@@ -51,4 +51,31 @@ final class PreviewStatusTests: XCTestCase {
         let decoded = try! JSONDecoder().decode(PreviewStatus.self, from: data)
         XCTAssertEqual(decoded, original)
     }
+
+    // MARK: fromHeaders (server → client)
+
+    func testParsesActiveHeaders() {
+        let endsMs = 1_800_000_000_000
+        let s = PreviewStatus.fromHeaders {
+            ["X-Spilr-Preview-State": "active", "X-Spilr-Preview-Ends-At": String(endsMs)][$0]
+        }
+        XCTAssertEqual(s?.state, .active)
+        XCTAssertEqual(s?.endsAt, Date(timeIntervalSince1970: Double(endsMs) / 1000))
+    }
+
+    func testParsesPaidPlan() {
+        let s = PreviewStatus.fromHeaders {
+            ["X-Spilr-Preview-State": "paid", "X-Spilr-Plan": "annual", "X-Spilr-Renews-At": "1800000000000"][$0]
+        }
+        XCTAssertEqual(s?.state, .paid)
+        XCTAssertEqual(s?.planLabel, "annual")
+        XCTAssertNotNil(s?.renewsAt)
+    }
+
+    func testMissingHeadersKeepCache() {
+        // No state header → nil, so AIService leaves the cached status untouched.
+        XCTAssertNil(PreviewStatus.fromHeaders { _ in nil })
+        // Unrecognised state → nil (defensive).
+        XCTAssertNil(PreviewStatus.fromHeaders { $0 == "X-Spilr-Preview-State" ? "wat" : nil })
+    }
 }

@@ -43,6 +43,26 @@ struct PreviewStatus: Codable, Equatable {
     /// The default / reset value — what a signed-out or never-used-AI client shows.
     static let notStarted = PreviewStatus(state: .notStarted)
 
+    /// Build from the server's `X-Spilr-Preview-*` headers. `lookup` returns a
+    /// header value by name (case-insensitive at the HTTPURLResponse layer).
+    /// Returns nil when the state header is absent or unrecognised, so a response
+    /// without preview headers (503, non-proxy) leaves the cached status untouched.
+    /// Pure, so it's unit-testable without the networking stack.
+    static func fromHeaders(_ lookup: (String) -> String?) -> PreviewStatus? {
+        guard let raw = lookup("X-Spilr-Preview-State"),
+              let state = PreviewState(rawValue: raw) else { return nil }
+        func date(_ field: String) -> Date? {
+            guard let s = lookup(field), let ms = Double(s) else { return nil }
+            return Date(timeIntervalSince1970: ms / 1000)
+        }
+        return PreviewStatus(
+            state: state,
+            endsAt: date("X-Spilr-Preview-Ends-At"),
+            planLabel: lookup("X-Spilr-Plan"),
+            renewsAt: date("X-Spilr-Renews-At")
+        )
+    }
+
     /// The state as it actually is at `now`: a cached `active` whose end date has
     /// since passed reads as `ended`, so Profile/Mirror are correct offline and
     /// across a multi-day gap without a fresh AI call.
