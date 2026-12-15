@@ -76,6 +76,8 @@ enum AnalyticsEvent: String {
     case echoSurfaced = "echo_surfaced"
     case echoAnswered = "echo_answered"
     case echoDismissed = "echo_dismissed"
+    case echoDeferred = "echo_deferred"
+    case echoWorkThroughStarted = "echo_work_through_started"
     case echoExpired = "echo_expired"
     case echoThemeExplored = "echo_theme_explored"
 
@@ -107,6 +109,19 @@ enum AnalyticsEvent: String {
     case dailyChatCompleted = "daily_chat_completed"
     case cbtModeStarted = "cbt_mode_started"
     case cbtModeCompleted = "cbt_mode_completed"
+    // Per-turn chat rhythm, to tell whether "question after question" is fixed.
+    // Counts and enums only, never message text. `daily_chat_turn` params:
+    // version (v1/v2), turn_index, user_words, spilr_asked (0/1),
+    // questions_so_far, and for v2 turn_kind (listen/reflect/ask/offer) + intent.
+    // Watch: questions per session, user_words trend across turn_index (shrinking
+    // replies = fatigue), and the turn_index where `daily_chat_closed` lands.
+    case dailyChatTurn = "daily_chat_turn"
+    /// outcome: saved / autosaved / left_short / left_empty.
+    case dailyChatClosed = "daily_chat_closed"
+    /// v2 only: intent (vent / untangle / unstuck) picked from the chips.
+    case dailyChatIntentSelected = "daily_chat_intent_selected"
+    /// v2 only: a tappable reply option was sent instead of typing.
+    case dailyChatOptionTapped = "daily_chat_option_tapped"
 
     // Journal interactions
     case journalFiltered = "journal_filtered"
@@ -116,15 +131,28 @@ enum AnalyticsEvent: String {
     // Theme & Appearance
     case themeChanged = "theme_changed"
 
+    // App Store review prompt (Apple's SKStoreReview sheet, asked once after a
+    // good moment — see ReviewRequestManager). `trigger` parameter is
+    // "entry_count" or "first_echo". iOS decides whether the sheet actually
+    // shows, so this records the request, not a guaranteed impression.
+    case reviewPromptRequested = "review_prompt_requested"
+
     // Spilr Pro paywall
     case paywallShown = "paywall_shown"
     case paywallPurchased = "paywall_purchased"
     case paywallDismissed = "paywall_dismissed"
 
+    // AI preview transparency
+    case previewExploreProTapped = "preview_explore_pro_tapped"
+    case previewManageTapped = "preview_manage_tapped"
+    case previewEndedNoteShown = "preview_ended_note_shown"
+    case previewEndedNoteDismissed = "preview_ended_note_dismissed"
+
     // Settings
     case settingsOpened = "settings_opened"
     case privacyPolicyViewed = "privacy_policy_viewed"
     case feedbackSent = "feedback_sent"
+    case attributionSelected = "attribution_selected"
 
     // Session events
     //
@@ -244,6 +272,15 @@ final class AnalyticsManager {
 
     func trackLoginCompleted(provider: String) {
         logEvent(.loginCompleted, parameters: ["provider": provider])
+    }
+
+    /// Self-reported acquisition channel from the settings "Where'd you hear
+    /// about us?" row. Independent of App Store Connect campaign attribution,
+    /// which only surfaces a channel once it clears 5 downloads — this captures
+    /// the small channels below that threshold. `channel` matches the ASC `ct`
+    /// campaign tokens (e.g. "ph", "hn") so both signals share a vocabulary.
+    func trackAttributionSelected(channel: String) {
+        logEvent(.attributionSelected, parameters: ["channel": channel])
     }
 
     // Onboarding
@@ -388,6 +425,14 @@ final class AnalyticsManager {
 
     func trackEchoDismissed() {
         logEvent(.echoDismissed)
+    }
+
+    func trackEchoDeferred(type: String) {
+        logEvent(.echoDeferred, parameters: ["echo_type": type])
+    }
+
+    func trackEchoWorkThroughStarted(type: String) {
+        logEvent(.echoWorkThroughStarted, parameters: ["echo_type": type])
     }
 
     // Pattern

@@ -6,6 +6,7 @@
 import SwiftUI
 import AuthenticationServices
 import UserNotifications
+import RevenueCat
 
 // MARK: - Root
 struct RootView: View {
@@ -26,6 +27,7 @@ struct RootView: View {
             switch authViewModel.authState {
             case .loading:
                 SplashView()
+                    .id(themeManager.themeID)
             case .authenticated:
                 // Show onboarding for brand-new users; skip straight to the app
                 // for returning users who already completed it.
@@ -40,7 +42,18 @@ struct RootView: View {
                                 showRetroConsentSheet = true
                             }
                         }
+                        // Re-identify on theme change so every in-app screen that
+                        // reads `AppTheme.*` rebuilds with the new palette (see
+                        // the top-of-body note about why onboarding is excluded).
+                        .id(themeManager.themeID)
                 } else {
+                    // IMPORTANT: no `.id(themeManager.themeID)` here. Onboarding's
+                    // Vibe step changes the theme live, and re-identifying this
+                    // subtree on every theme tap would destroy OnboardingView and
+                    // reset its `@State step` back to the first screen — the
+                    // "it jumps to the start when I pick a theme" bug. OnboardingView
+                    // observes ThemeManager itself, so its body (and the Vibe step)
+                    // still re-render in the new palette without a forced rebuild.
                     OnboardingView {
                         // Completion handler — @AppStorage updates automatically,
                         // the body re-runs and switches to MainTabView.
@@ -49,18 +62,21 @@ struct RootView: View {
                 }
             case .unverified:
                 VerificationView()
+                    .id(themeManager.themeID)
             case .unauthenticated:
                 AuthContainerView()
+                    .id(themeManager.themeID)
             }
         }
         .animation(.easeInOut(duration: 0.4), value: authViewModel.authState)
         .animation(.easeInOut(duration: 0.4), value: onboardingCompleted)
         // UI tests only: `-UITestSignIn email:password` (no-op otherwise).
         .task { await TestLaunchConfig.signInIfRequested() }
-        // Re-identify the whole tree when the theme changes so every screen that
-        // reads `AppTheme.*` rebuilds with the new palette. `AppTheme.active` is
-        // already updated by ThemeManager before this runs.
-        .id(themeManager.themeID)
+        // Theme live-switching: every branch except onboarding re-identifies on
+        // `themeManager.themeID` (applied per-branch above) so screens that read
+        // `AppTheme.*` without observing ThemeManager rebuild with the new palette.
+        // `AppTheme.active` is already updated by ThemeManager before this runs.
+        // Onboarding is deliberately left out — see the note on its branch above.
         // Each palette declares whether it is a light or dark UI. Most palettes
         // are light; Moon is dark. Driving this from the palette (instead of the
         // old hard `.light` pin) keeps system label/control colours legible
@@ -298,6 +314,78 @@ struct MainTabView: View {
 }
 
 // MARK: - Profile view
+/// Where a new user first heard about Spilr, asked once in Settings → Feedback.
+///
+/// Raw values match the App Store Connect campaign `ct` tokens so the in-app
+/// signal and ASC campaign attribution share one vocabulary (see the campaign
+/// link plan). `friend`/`other` are in-app-only and have no ASC campaign.
+enum AcquisitionChannel: String, CaseIterable, Identifiable {
+    case hn, ph, linkedin, x, reddit, whatsapp, directories, friend, other
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .hn: return "Hacker News"
+        case .ph: return "Product Hunt"
+        case .linkedin: return "LinkedIn"
+        case .x: return "X (Twitter)"
+        case .reddit: return "Reddit"
+        case .whatsapp: return "WhatsApp"
+        case .directories: return "App Store / search"
+        case .friend: return "A friend"
+        case .other: return "Other"
+        }
+    }
+}
+
+/// The "Where'd you hear about us?" picker pushed from Settings → Feedback.
+/// Selecting a channel logs `attribution_selected` and stores the choice via
+/// the caller's `@AppStorage` binding, then pops back.
+struct AttributionPickerView: View {
+    @Binding var selection: String
+    /// Called with the chosen channel so the owning view can log analytics and
+    /// mirror the choice to Firestore (ViewModel owns the mutations).
+    let onSelect: (AcquisitionChannel) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            AppTheme.paper.ignoresSafeArea()
+
+            Form {
+                Section {
+                    ForEach(AcquisitionChannel.allCases) { channel in
+                        Button {
+                            selection = channel.rawValue
+                            onSelect(channel)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(channel.label)
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(AppTheme.ink)
+                                Spacer()
+                                if selection == channel.rawValue {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(AppTheme.inkSoft)
+                                }
+                            }
+                        }
+                        .listRowBackground(AppTheme.cream)
+                    }
+                } header: {
+                    Text("Where'd you hear about Spilr?")
+                        .foregroundStyle(AppTheme.inkSoft)
+                }
+            }
+            .scrollContentBackground(.hidden)
+        }
+        .navigationTitle("Where'd you hear about us?")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 struct ProfileView: View {
     @EnvironmentObject var authViewModel: AuthViewModel
     @StateObject private var entitlements = EntitlementService.shared
@@ -312,6 +400,9 @@ struct ProfileView: View {
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var calendarStatus: CalendarService.Status = .notConnected
     @State private var isConnectingCalendar = false
+    /// Self-reported acquisition channel (raw value of `AcquisitionChannel`).
+    /// Empty until the user answers "Where'd you hear about us?" once.
+    @AppStorage("attributionChannel") private var attributionChannel = ""
 
     private var notificationStatusLabel: String {
         switch notificationStatus {
@@ -401,45 +492,67 @@ struct ProfileView: View {
                     }
 
                     // MARK: Spilr Pro
+                    // One grouped component across four preview states (see
+                    // PreviewStatusCopy.profile). Status on top, one action below a
+                    // divider. "Manage subscription" opens the App Store page (via
+                    // RevenueCat's managementURL, NOT showManageSubscriptions() — its
+                    // native sheet traps a user whose App Store session isn't
+                    // authenticated) and shows only for a real StoreKit sub; owner/
+                    // debug access has nothing to manage, so its action row is hidden.
                     if !authViewModel.isGuest {
+                        let proRow = PreviewStatusCopy.profile(entitlements.previewStatus)
+                        let showsAction = !proRow.isManage || entitlements.isPro
                         Section {
-                            if entitlements.hasProAccess {
+                            VStack(spacing: 0) {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "checkmark.seal.fill")
+                                    Image(systemName: proRow.isManage ? "checkmark.seal.fill" : "sparkles")
                                         .font(.system(size: 18))
                                         .foregroundStyle(AppTheme.terracotta)
-                                    Text(entitlements.accessLabel)
-                                        .accessibilityIdentifier("profile.proStatus")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(AppTheme.ink)
-                                }
-                                .padding(.vertical, 4)
-                                .listRowBackground(AppTheme.cream)
-                            } else {
-                                Button {
-                                    showPaywall = true
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 18))
-                                            .foregroundStyle(AppTheme.terracotta)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("Get Spilr Pro")
-                                                .font(.system(size: 15, weight: .semibold))
-                                                .foregroundStyle(AppTheme.ink)
-                                            Text("Unlimited AI, deeper patterns.")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(proRow.title)
+                                            .accessibilityIdentifier("profile.proStatus")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(AppTheme.ink)
+                                        if let subtitle = proRow.subtitle {
+                                            Text(subtitle)
                                                 .font(.caption)
                                                 .foregroundStyle(AppTheme.inkSoft)
                                         }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption)
-                                            .foregroundStyle(AppTheme.inkSoft)
                                     }
-                                    .padding(.vertical, 4)
+                                    Spacer()
                                 }
-                                .listRowBackground(AppTheme.cream)
+                                .padding(.vertical, 10)
+
+                                if showsAction {
+                                    Divider().overlay(AppTheme.inkSoft.opacity(0.15))
+                                    Button {
+                                        if proRow.isManage {
+                                            AnalyticsManager.shared.logEvent(.previewManageTapped)
+                                            Task {
+                                                let fallback = URL(string: "https://apps.apple.com/account/subscriptions")!
+                                                let url = (try? await Purchases.shared.customerInfo())?.managementURL ?? fallback
+                                                await UIApplication.shared.open(url)
+                                            }
+                                        } else {
+                                            AnalyticsManager.shared.logEvent(.previewExploreProTapped)
+                                            showPaywall = true
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Text(proRow.action)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(proRow.isManage ? AppTheme.ink : AppTheme.terracottaDeep)
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption)
+                                                .foregroundStyle(AppTheme.inkSoft)
+                                        }
+                                        .padding(.vertical, 10)
+                                    }
+                                    .accessibilityIdentifier(proRow.isManage ? "profile.manageSubscription" : "profile.explorePro")
+                                }
                             }
+                            .listRowBackground(AppTheme.cream)
                         }
                     }
 
@@ -589,6 +702,25 @@ struct ProfileView: View {
 
                     // MARK: Feedback & support
                     Section {
+                        NavigationLink {
+                            AttributionPickerView(selection: $attributionChannel) { channel in
+                                AnalyticsManager.shared.trackAttributionSelected(channel: channel.rawValue)
+                                authViewModel.recordAcquisitionChannel(channel.rawValue)
+                            }
+                        } label: {
+                            HStack {
+                                Label("Where'd you hear about us?", systemImage: "sparkles")
+                                    .font(.system(size: 15))
+                                Spacer()
+                                if let channel = AcquisitionChannel(rawValue: attributionChannel) {
+                                    Text(channel.label)
+                                        .font(AppTheme.mono(size: 12))
+                                        .foregroundStyle(AppTheme.inkSoft)
+                                }
+                            }
+                        }
+                        .listRowBackground(AppTheme.cream)
+
                         Button {
                             AnalyticsManager.shared.logEvent(.feedbackSent)
                             if let url = URL(string: "mailto:support@getspilr.com?subject=Spilr%20Feedback") {

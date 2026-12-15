@@ -78,4 +78,35 @@ final class PreviewStatusTests: XCTestCase {
         // Unrecognised state → nil (defensive).
         XCTAssertNil(PreviewStatus.fromHeaders { $0 == "X-Spilr-Preview-State" ? "wat" : nil })
     }
+
+    // MARK: Profile copy (the lines the user reads)
+
+    func testProfileCopyPerState() {
+        XCTAssertEqual(PreviewStatusCopy.profile(PreviewStatus(state: .notStarted), now: now),
+                       .init(title: "7-day AI preview", subtitle: "Starts when you first use AI.",
+                             action: "Explore Spilr Pro", isManage: false))
+
+        let active = PreviewStatusCopy.profile(PreviewStatus(state: .active, endsAt: now.addingTimeInterval(2.5 * day)), now: now)
+        XCTAssertEqual(active.title, "AI preview · 3 days left")
+        XCTAssertTrue(active.subtitle?.hasPrefix("Ends ") == true)
+        XCTAssertTrue(active.subtitle?.contains("Writing stays free") == true)
+        XCTAssertFalse(active.isManage)
+
+        XCTAssertEqual(PreviewStatusCopy.profile(PreviewStatus(state: .ended, endsAt: now.addingTimeInterval(-day)), now: now),
+                       .init(title: "AI preview ended", subtitle: "Your journal stays free.",
+                             action: "Explore Spilr Pro", isManage: false))
+
+        let paid = PreviewStatusCopy.profile(PreviewStatus(state: .paid, planLabel: "annual", renewsAt: now), now: now)
+        XCTAssertEqual(paid.title, "You're on Spilr Pro")
+        XCTAssertTrue(paid.isManage)
+        XCTAssertEqual(paid.action, "Manage subscription")
+        XCTAssertTrue(paid.subtitle?.contains("Annual") == true && paid.subtitle?.contains("renews") == true)
+
+        XCTAssertNil(PreviewStatusCopy.profile(PreviewStatus(state: .paid), now: now).subtitle)
+
+        let owner = PreviewStatusCopy.profile(PreviewStatus(state: .owner), now: now)
+        XCTAssertEqual(owner.title, "You're on Spilr Pro")
+        XCTAssertNil(owner.subtitle)
+        XCTAssertTrue(owner.isManage)
+    }
 }

@@ -86,3 +86,57 @@ struct PreviewStatus: Codable, Equatable {
         return secondsLeft >= 0 && secondsLeft <= 48 * 3_600
     }
 }
+
+/// The exact strings each surface shows. Pure and unit-tested, the way
+/// `PaywallCopy` is — these are the lines the user reads, so they're pinned.
+enum PreviewStatusCopy {
+
+    private static let endsFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "d MMM"; return f
+    }()
+    private static let renewsFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "d MMM yyyy"; return f
+    }()
+
+    /// One Profile row, four states. `isManage` true ⇒ the action manages an
+    /// existing subscription; false ⇒ it opens the paywall.
+    struct ProfileRow: Equatable {
+        let title: String
+        let subtitle: String?
+        let action: String
+        let isManage: Bool
+    }
+
+    static func profile(_ s: PreviewStatus, now: Date = Date()) -> ProfileRow {
+        switch s.resolvedState(now: now) {
+        case .notStarted:
+            return ProfileRow(title: "7-day AI preview",
+                              subtitle: "Starts when you first use AI.",
+                              action: "Explore Spilr Pro", isManage: false)
+        case .active:
+            let n = s.daysRemaining(now: now) ?? 0
+            let subtitle = s.endsAt.map { "Ends \(endsFmt.string(from: $0)) · Writing stays free" }
+            return ProfileRow(title: "AI preview · \(n) day\(n == 1 ? "" : "s") left",
+                              subtitle: subtitle,
+                              action: "Explore Spilr Pro", isManage: false)
+        case .ended:
+            return ProfileRow(title: "AI preview ended",
+                              subtitle: "Your journal stays free.",
+                              action: "Explore Spilr Pro", isManage: false)
+        case .paid:
+            let subtitle: String?
+            if let plan = s.planLabel, let renews = s.renewsAt {
+                subtitle = "\(plan.capitalized) · renews \(renewsFmt.string(from: renews))"
+            } else if let renews = s.renewsAt {
+                subtitle = "Renews \(renewsFmt.string(from: renews))"
+            } else {
+                subtitle = nil
+            }
+            return ProfileRow(title: "You're on Spilr Pro", subtitle: subtitle,
+                              action: "Manage subscription", isManage: true)
+        case .owner:
+            return ProfileRow(title: "You're on Spilr Pro", subtitle: nil,
+                              action: "Manage subscription", isManage: true)
+        }
+    }
+}
