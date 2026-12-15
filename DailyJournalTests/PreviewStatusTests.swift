@@ -109,4 +109,31 @@ final class PreviewStatusTests: XCTestCase {
         XCTAssertNil(owner.subtitle)
         XCTAssertTrue(owner.isManage)
     }
+
+    // MARK: Mirror line
+
+    func testMirrorLinePerState() {
+        let h = 3600.0
+        // Active beyond 48h → nothing.
+        XCTAssertNil(PreviewStatusCopy.mirrorLine(
+            PreviewStatus(state: .active, endsAt: now.addingTimeInterval(72 * h)), now: now, lastUpdate: nil))
+        // Active within 48h → quiet, non-tappable end date.
+        let soon = PreviewStatusCopy.mirrorLine(
+            PreviewStatus(state: .active, endsAt: now.addingTimeInterval(36 * h)), now: now, lastUpdate: nil)
+        XCTAssertTrue(soon?.text.hasPrefix("AI preview ends") == true)
+        XCTAssertEqual(soon?.tappable, false)
+        // Ended with a last-update date → tappable paused line.
+        let ended = PreviewStatusCopy.mirrorLine(
+            PreviewStatus(state: .ended, endsAt: now.addingTimeInterval(-24 * h)), now: now, lastUpdate: now.addingTimeInterval(-24 * h))
+        XCTAssertTrue(ended?.text.hasPrefix("AI insights paused") == true && ended?.text.contains("Updated") == true)
+        XCTAssertEqual(ended?.tappable, true)
+        // Ended with no content date → paused, no date.
+        XCTAssertEqual(PreviewStatusCopy.mirrorLine(
+            PreviewStatus(state: .ended, endsAt: now.addingTimeInterval(-h)), now: now, lastUpdate: nil)?.text,
+            "AI insights paused")
+        // Never shown for paid / owner / not started.
+        for state in [PreviewState.notStarted, .paid, .owner] {
+            XCTAssertNil(PreviewStatusCopy.mirrorLine(PreviewStatus(state: state), now: now, lastUpdate: now))
+        }
+    }
 }

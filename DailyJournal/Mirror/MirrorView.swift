@@ -46,6 +46,10 @@ final class MirrorViewModel: ObservableObject {
     /// 0–10 ratings for `MoodTrendCard` — onboarding's baseline plus every
     /// guided entry's before/after. See `MoodLogService`.
     @Published var moodPoints: [MoodLogPoint] = []
+    /// The always-on Reflections layer (mood / month rhythm / on this day).
+    /// Built locally — `base` pre-paint from `moodPoints` + `facts.entryDates`,
+    /// then `enriched` post-paint. See `MirrorReflections`.
+    @Published var reflections: MirrorReflections = .empty
     @Published var totalEntries: Int = 0
     /// Starts TRUE. `hypotheses == []` and `totalEntries == 0` both read as "this
     /// user has nothing yet", so rendering before the load meant "nothing here yet"
@@ -87,6 +91,11 @@ final class MirrorViewModel: ObservableObject {
     /// from SelfModelView. Only the very first fetch shows the spinner; subsequent
     /// refreshes (pull-to-refresh, FAB callback) silently update in the background.
     private var hasLoaded = false
+    /// One-shot guard for the forced server read of hypotheses in `performLoad`.
+    /// Bounds the stale-empty-cache recovery to a single extra round-trip per
+    /// session (it resets on relaunch), so a genuinely-empty account doesn't pay
+    /// a server read on every Mirror open.
+    private var didForceHypothesesRefresh = false
     /// The in-flight load, if any. MainTabView pre-warms this VM at the same time
     /// the Mirror tab's own `.task` runs, so two `load()` passes used to overlap:
     /// the second would set `isLoading = true`, and the FIRST one's `defer` would
@@ -268,6 +277,15 @@ final class MirrorViewModel: ObservableObject {
         firstSevenCard = DerivedService.shared.firstSeven
         derivedLoadFailed = DerivedService.shared.loadFailed
 
+        // Reflections (step 1): show the heaviness sparkline immediately while
+        // KEEPING the month count / on-this-day already computed on a previous
+        // load. Never resets those to a placeholder on a refresh — the number
+        // stays put instead of blinking.
+        let mood = moodPoints
+        if reflections.heaviness != mood {
+            reflections = reflections.withHeaviness(mood)
+        }
+
         AIService.cacheLifeContext(await lifeCtx)
 
         // Deterministic Self Model assembly — if no server-side model exists,
@@ -287,6 +305,32 @@ final class MirrorViewModel: ObservableObject {
         // 25s-timeout Gemini call.
         isLoading = false
         hasLoaded = true
+
+        // Reflections (step 2): the month count + on-this-day, built ONCE from a
+        // single source with all reads in parallel, assigned only if it actually
+        // changed — so a refresh that lands the same numbers causes no re-render
+        // or flicker. Post-paint, cache-first, no AI (like the mine/backfill).
+        let builtReflections = await MirrorReflections.build(moodPoints: mood, userId: userId)
+        if builtReflections != reflections {
+            reflections = builtReflections
+        }
+
+        // Cache-first hypotheses can come back as a stale EMPTY snapshot when the
+        // server mined AFTER this device last hydrated the query (the background
+        // refresh warms the cache, but this view doesn't re-read it, so the
+        // profile sits empty until a reinstall). For an account past the mining
+        // floor that just painted the empty state, do ONE direct server read so
+        // freshly-mined hypotheses render on their own. Once per session — the
+        // forced read also warms the cache, so later cache-first loads are fine.
+        if hypotheses.isEmpty, totalEntries >= 3, !didForceHypothesesRefresh {
+            didForceHypothesesRefresh = true
+            await MirrorGraphService.shared.loadHypotheses(for: userId, forceServer: true)
+            hypotheses = MirrorGraphService.shared.hypotheses
+            if !selfModel.isSurfaceable, hypotheses.count >= 3 {
+                SelfModelService.shared.assembleFromHypotheses(hypotheses, userId: userId)
+                selfModel = SelfModelService.shared.selfModel
+            }
+        }
 
         // Reconcile entries that were saved without a persisted analysis (AI
         // was unavailable or failed at save time). The mine's maturity gate
@@ -535,6 +579,7 @@ struct MirrorView: View {
     // Falls back to creating its own when used standalone (previews, deep links).
     @ObservedObject private var vm: MirrorViewModel
     @EnvironmentObject private var router: AppRouter
+    @StateObject private var entitlements = EntitlementService.shared
     @State private var showAsk = false
     @State private var showLetter = false
     /// The 7-entry "First Sketch" ceremony (FirstSketchView). Shown once, the
@@ -547,6 +592,38 @@ struct MirrorView: View {
         vm = viewModel ?? MirrorViewModel(userId: userId)
     }
 
+    /// The preview status line under the heading. Secondary text, no container or
+    /// icon (matches the 48h and expiry treatments); the whole line taps through
+    /// to the existing Pro screen when `tappable`.
+    @ViewBuilder
+    private func previewStatusLine(_ line: (text: String, tappable: Bool)) -> some View {
+        if line.tappable {
+            Button { PaywallPresenter.present(.mirror) } label: {
+                HStack(spacing: 6) {
+                    Text(line.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(AppTheme.inkSoft)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(AppTheme.inkSoft)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Text(line.text)
+                .font(.system(size: 13))
+                .foregroundStyle(AppTheme.inkSoft)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -556,6 +633,16 @@ struct MirrorView: View {
                     ProgressView("Reading your mirror\u{2026}")
                         .tint(AppTheme.terracotta)
                 } else {
+                  VStack(spacing: 0) {
+                    // Preview status, under the heading: a quiet end date in the
+                    // final 48h, or a tappable "insights paused" line after expiry.
+                    // Nothing otherwise. (See PreviewStatusCopy.mirrorLine.)
+                    if let line = PreviewStatusCopy.mirrorLine(
+                        entitlements.previewStatus,
+                        lastUpdate: vm.weeklyLetter?.generatedAt
+                    ) {
+                        previewStatusLine(line)
+                    }
                     // `onAsk` nil below the entry threshold — the card simply
                     // isn't rendered, same gate the old screen applied.
                     SelfModelView(
@@ -568,9 +655,19 @@ struct MirrorView: View {
                         } : nil,
                         weeklyLetter: vm.weeklyLetter,
                         onOpenLetter: { openLetter(source: "banner") },
-                        moodPoints: vm.moodPoints
+                        moodPoints: vm.moodPoints,
+                        // Raw mined hypotheses back the early "First
+                        // observations" stage directly, so it no longer waits
+                        // on an assembled model (`version > 0`). `derivedLoadFailed`
+                        // lets the empty branch tell "offline" from "un-mined".
+                        hypotheses: vm.hypotheses,
+                        derivedLoadFailed: vm.derivedLoadFailed,
+                        unlockHint: vm.unlockHint,
+                        reflections: vm.reflections,
+                        onReread: { router.showInJournal(entryId: $0) }
                     )
                     .refreshable { await vm.load() }
+                  }
                 }
             }
             .composeFAB(userId: vm.userId) { Task { await vm.load() } }

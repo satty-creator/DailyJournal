@@ -139,4 +139,23 @@ enum PreviewStatusCopy {
                               action: "Manage subscription", isManage: true)
         }
     }
+
+    /// The one secondary-text line under the Mirror heading, or nil to show
+    /// nothing. Active shows a quiet end date only in the final 48h; ended shows
+    /// a tappable "insights paused" line (→ Pro); paid/owner/not-started show
+    /// nothing. `lastUpdate` is the most recent generated Mirror content date.
+    static func mirrorLine(_ s: PreviewStatus, now: Date = Date(), lastUpdate: Date?) -> (text: String, tappable: Bool)? {
+        switch s.resolvedState(now: now) {
+        case .active:
+            guard s.isWithinFinal48h(now: now), let endsAt = s.endsAt else { return nil }
+            return ("AI preview ends \(endsFmt.string(from: endsAt))", false)
+        case .ended:
+            if let lastUpdate {
+                return ("AI insights paused · Updated \(endsFmt.string(from: lastUpdate))", true)
+            }
+            return ("AI insights paused", true)
+        case .notStarted, .paid, .owner:
+            return nil
+        }
+    }
 }
