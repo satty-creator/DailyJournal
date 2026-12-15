@@ -158,4 +158,10 @@ enum PreviewStatusCopy {
             return nil
         }
     }
+
+    /// Whether to show the one-time "preview ended, writing stays free" note.
+    /// True only once: the preview has ended and we haven't shown it before.
+    static func shouldShowEndedNote(_ s: PreviewStatus, now: Date = Date(), alreadyShown: Bool) -> Bool {
+        s.resolvedState(now: now) == .ended && !alreadyShown
+    }
 }

@@ -136,4 +136,21 @@ final class PreviewStatusTests: XCTestCase {
             XCTAssertNil(PreviewStatusCopy.mirrorLine(PreviewStatus(state: state), now: now, lastUpdate: now))
         }
     }
+
+    // MARK: One-time ended note
+
+    func testShouldShowEndedNote() {
+        let ended = PreviewStatus(state: .ended, endsAt: now.addingTimeInterval(-3600))
+        XCTAssertTrue(PreviewStatusCopy.shouldShowEndedNote(ended, now: now, alreadyShown: false))
+        XCTAssertFalse(PreviewStatusCopy.shouldShowEndedNote(ended, now: now, alreadyShown: true))
+        // A cached active whose end date passed also counts as ended.
+        XCTAssertTrue(PreviewStatusCopy.shouldShowEndedNote(
+            PreviewStatus(state: .active, endsAt: now.addingTimeInterval(-1)), now: now, alreadyShown: false))
+        // Never for active / paid / owner / not started.
+        XCTAssertFalse(PreviewStatusCopy.shouldShowEndedNote(
+            PreviewStatus(state: .active, endsAt: now.addingTimeInterval(86_400)), now: now, alreadyShown: false))
+        for state in [PreviewState.notStarted, .paid, .owner] {
+            XCTAssertFalse(PreviewStatusCopy.shouldShowEndedNote(PreviewStatus(state: state), now: now, alreadyShown: false))
+        }
+    }
 }
