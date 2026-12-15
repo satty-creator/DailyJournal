@@ -59,13 +59,19 @@ const {
   gateExceptionObservation, selectForToday,
 } = require("./lib/gate");
 const {
-  buildFormulationPrompt, buildMirrorMPrompt, buildAskPrompt,
+  buildFormulationPrompt, buildMirrorMPrompt, buildAskPrompt, buildAskPromptV2,
 } = require("./lib/prompts");
 const {
   isOwnerToken, decideAccess, hasAIAccess, resolveAppUserId, entitlementUpdateFromEvent,
+  previewStatusFor, previewHeaders,
 } = require("./lib/entitlement");
 const { isStubEnabled, stubGeminiResponse } = require("./lib/geminiStub");
+const { routeFor, routedGenerationConfig, chargedTokens } = require("./lib/modelRouting");
 const { buildAuthEmail, rewriteVerifyLink } = require("./lib/authEmail");
+const {
+  ASK_V2_PROMPT_VERSION, sanitizeAskRequest, looksLikeSelfQuestion,
+  buildAskPassagesBlock, buildAskModelBlock, finalizeAskResponse, buildAskEntriesBlock,
+} = require("./lib/ask");
 
 admin.initializeApp();
 
@@ -235,7 +241,9 @@ async function enqueueNextPage(job, cursor, runDate) {
 // Set with:  firebase functions:secrets:set GEMINI_KEY
 const GEMINI_KEY = defineSecret("GEMINI_KEY");
 
-// Keep in sync with the model used across the app.
+// Keep in sync with the model used across the app. One surface can run on a
+// different model via lib/modelRouting.js (today: chat_turn_v2 on Flash); every
+// surface not listed there uses this.
 // Bumped from gemini-2.5-flash-lite (Aug 2026): Google now returns 404
 // "no longer available to new users" for the 2.5 line on newly-issued API
 // keys. gemini-3.5-flash-lite is the current stable, fast, low-cost successor.
@@ -250,7 +258,7 @@ const MODEL = "gemini-3.5-flash-lite";
 // "unknown", same as an untagged call site.
 const KNOWN_SURFACES = new Set([
   "journal_insights", "echo_extraction",
-  "chat_turn_cbt", "chat_weave_thought_journal",
+  "chat_turn_cbt", "chat_turn_v2", "chat_weave_thought_journal",
   "chat_session_state", "chat_model_ops",
   "mirror_analyze_entry",
   "template_weave_entry",
@@ -347,7 +355,11 @@ async function checkAIBudget(db, uid, surface, isOwner = false, opts = {}) {
     if (!data && !startPreview) {
       // No doc yet and we won't bootstrap one — treat as a not-yet-started
       // preview (allowed) without writing anything.
-      return decideAccess({ entitlement: "free" }, now.getTime(), surface, isOwner);
+      const freeData = { entitlement: "free" };
+      return {
+        ...decideAccess(freeData, now.getTime(), surface, isOwner),
+        previewStatus: previewStatusFor(freeData, now.getTime(), isOwner),
+      };
     }
 
     if (!data) {
@@ -386,7 +398,10 @@ async function checkAIBudget(db, uid, surface, isOwner = false, opts = {}) {
       }
     }
 
-    return decideAccess(data, now.getTime(), surface, isOwner);
+    return {
+      ...decideAccess(data, now.getTime(), surface, isOwner),
+      previewStatus: previewStatusFor(data, now.getTime(), isOwner),
+    };
   });
 }
 
@@ -515,6 +530,13 @@ exports.geminiProxy = onRequest(
     try {
       const budgetCheck = await checkAIBudget(admin.firestore(), uid, surface, isOwner);
       ledger = budgetCheck.ledger;
+      // Preview status for the client (so it can show "5 days left" / "ended"
+      // without reading aiUsage). Staged on `res` here so EVERY later return —
+      // the 402 below, the stub, and the real upstream 200 — carries it.
+      // Plan/renewal headers are intentionally omitted: the stored RevenueCat
+      // fields don't reliably give the billing interval or renew-vs-cancel, so
+      // the client shows "You're on Spilr Pro" without a false claim. (See ledger ruling.)
+      res.set(previewHeaders(budgetCheck.previewStatus));
       if (!budgetCheck.allowed) {
         // `reason` lets the client tell "your preview is over — here's Pro"
         // (preview_ended / expired) apart from "a paying user hit today's cap"
@@ -538,9 +560,12 @@ exports.geminiProxy = onRequest(
       return;
     }
 
-    // 3. Forward to Gemini. Node 20 has global fetch.
+    // 3. Forward to Gemini. Node 20 has global fetch. A routed surface
+    //    (lib/modelRouting.js) runs on its own model; everything else on MODEL.
+    const route = routeFor(surface);
+    const model = route ? route.model : MODEL;
     const url =
-      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}` +
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}` +
       `:generateContent?key=${GEMINI_KEY.value()}`;
 
     // `systemInstruction` is a top-level Gemini field that sits OUTSIDE the
@@ -570,7 +595,9 @@ exports.geminiProxy = onRequest(
 
     const upstreamBody = {
       contents: body.contents,
-      generationConfig,
+      // A route sets thinking server-side (never from the client) and adds room
+      // for it; unrouted surfaces get the clamped config unchanged.
+      generationConfig: routedGenerationConfig(generationConfig, route, MAX_OUTPUT_TOKENS_CEILING),
     };
     if (body.systemInstruction) {
       upstreamBody.systemInstruction = body.systemInstruction;
@@ -624,7 +651,7 @@ exports.geminiProxy = onRequest(
           parsed.candidates[0].finishReason;
         const blockReason = parsed && parsed.promptFeedback && parsed.promptFeedback.blockReason;
         if (finishReason || blockReason) {
-          console.log("aiFinish", { uid, surface, finishReason: finishReason || null, blockReason: blockReason || null });
+          console.log("aiFinish", { uid, surface, model, finishReason: finishReason || null, blockReason: blockReason || null });
         }
         if (usage) {
           const inTok = usage.promptTokenCount || 0;
@@ -641,12 +668,18 @@ exports.geminiProxy = onRequest(
             // turn" (AIService+Chat.swift's nextChatTurn) from an assumption
             // into a measured number. See ai-cost-audit-2026-09-06.md cut #8.
             cachedContentTokenCount: usage.cachedContentTokenCount || 0,
-            model: MODEL,
+            // Billed by Google as output but not part of candidatesTokenCount.
+            // Logged for every surface so thinking spend is visible.
+            thoughtsTokenCount: usage.thoughtsTokenCount || 0,
+            model,
           });
           // Charge the budget against what was actually spent, discounting the
-          // cached portion of the input (see billedInputTokens). Best-effort: a
-          // failure here must not affect the response already streaming back.
-          recordAIUsage(admin.firestore(), uid, surface, ledger, billedInputTokens(usage), outTok)
+          // cached portion of the input (see billedInputTokens). A routed surface
+          // is charged in default-model units, thinking included (see
+          // lib/modelRouting.js chargedTokens). Best-effort: a failure here must
+          // not affect the response already streaming back.
+          const charged = chargedTokens(usage, billedInputTokens(usage), route);
+          recordAIUsage(admin.firestore(), uid, surface, ledger, charged.inTok, charged.outTok)
             .catch((e) => console.error("recordAIUsage failed", { uid, surface, error: String(e) }));
         }
       } catch (e) {
@@ -777,11 +810,6 @@ const SAFETY_RULES = `NON-NEGOTIABLE SAFETY RULES. These override every other in
 // retired), so this is a constant rather than a per-user lookup.
 const WEEKLY_LETTER_HOUR = 18;
 
-// Fixed local hour for the daily reading push — 8am. Same rationale as
-// WEEKLY_LETTER_HOUR: no per-user preferredHour field exists, so this is a
-// constant rather than a per-user lookup.
-const DAILY_READING_HOUR = 8;
-
 // `localWeekdayAndHour` now comes from ./lib/time, where it is a thin wrapper
 // over the fuller `localDateParts` the derived jobs need (dateKey + band +
 // weekday). One implementation, one set of timezone bugs.
@@ -823,24 +851,6 @@ exports.dispatchUserWork = onTaskDispatched(
         ? await enqueueForUsers("buildUserWeeklyLetter", due, (uid) => ({ uid, runDate }), runDate)
         : 0;
       console.log("dispatch weeklyLetter page", { size: docs.length, due: due.length, enqueued, nextCursor });
-      return;
-    }
-
-    if (job === "dailyReading") {
-      // Hourly dispatch (see generateDailyReadingPush below), filtered here
-      // to each user's own local morning hour — a fixed UTC cron would fire
-      // at the same instant for everyone regardless of timezone.
-      const now = new Date(runDate);
-      const { docs, nextCursor } = await fetchUserPage(db, ["timezone"], cursor);
-      if (nextCursor) await enqueueNextPage(job, nextCursor, runDate);
-      const due = docs.filter((d) => {
-        const { hour } = localWeekdayAndHour(now, (d.data() || {}).timezone);
-        return hour === DAILY_READING_HOUR;
-      }).map((d) => d.id);
-      const enqueued = due.length
-        ? await enqueueForUsers("sendDailyReadingPush", due, (uid) => ({ uid, runDate }), runDate)
-        : 0;
-      console.log("dispatch dailyReading page", { size: docs.length, due: due.length, enqueued, nextCursor });
       return;
     }
 
@@ -918,6 +928,21 @@ const MAX_ABSENCE_CANDIDATES = 4; // hand the model a shortlist, not a haystack.
 // spent on the small number of hypotheses that are allowed to surface at all.
 const AUDIT_MAX_PER_RUN = 3;
 const CE_NOTES_PER_CALL = 12;   // unseen notes handed to the CE pass.
+
+// Below this many analyses in the window, requiring a counter-example to WRITE
+// a hypothesis is unsatisfiable by construction — the same reasoning that
+// exempts absences (see `c_patternTypeNeedsCounterEvidence`). A counter-example
+// is "a different entry where the pattern didn't hold"; with only a handful of
+// entries there aren't enough un-cited notes to supply one, so the rule dropped
+// EVERY non-absence candidate and the mine wrote nothing — a 5-entry account
+// stayed on "Still learning" forever despite clearing the MIN_ANALYSES gate.
+// Below the floor we write the claim as a tentative, un-audited `observed_once`
+// item (the client's "First observations" early stage, gated on the looser
+// `isObservationSurfaceable`, renders exactly these as "still forming"). At or
+// above the floor the quality gate re-engages: by then the corpus is big enough
+// that a real counter-example could exist, so its absence is informative. Set to
+// the 7-entry unlock rung so server writes and the client's early stage agree.
+const CE_MIN_CORPUS = 7;
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 const DECAY_DAYS = 45;          // no new evidence for this long ⇒ retire.
@@ -1097,6 +1122,28 @@ function computeMeasuredDeltas(analyses) {
  *  deterministically-computed absence shortlist, and the user's own past
  *  corrections as hard exclusions. */
 function buildMinePrompt(analysesForModel, absences, exclusions, measuredDeltas) {
+  // EARLY STAGE: below CE_MIN_CORPUS entries nothing has recurred yet, and the
+  // recurrence-first framing below ("fewer is better / zero is acceptable /
+  // ≥2 episodes for a link") correctly makes the model return nothing — which
+  // left the Mirror's "First observations" rung empty for exactly the new users
+  // it was built for. Here we instead ask for 1–3 tentative, single-entry first
+  // impressions, honestly framed as forming. The specificity, no-label,
+  // no-identity, verbatim-quote and crisis rules are UNCHANGED — the bar on
+  // what is said stays; only the demand that it have recurred is lifted.
+  const isEarly = analysesForModel.length < CE_MIN_CORPUS;
+
+  const taskLine = isEarly
+    ? `TASK — this person is new: only ${analysesForModel.length} entr${analysesForModel.length === 1 ? "y" : "ies"} so far, so nothing has had the chance to recur yet. Surface 1 to ${Math.min(3, MAX_HYPOTHESES)} TENTATIVE FIRST OBSERVATIONS from what little they have written — honest first impressions, each grounded in a real moment from a single entry and framed as still forming. Reason over the distilled notes; do not ask for more.`
+    : `TASK — find at most ${MAX_HYPOTHESES} patterns across these structured notes from one person's journal (most recent first). Each note is already distilled — reason over it, do not ask for more.`;
+
+  const volumeRule = isEarly
+    ? `- These are first reads, not verdicts. An observation may rest on a SINGLE entry — say it comes from one moment, and NEVER imply a trend or recurrence. Surface at least one if anything concrete can be grounded in a verbatim quote; return zero only if there is genuinely nothing specific to point to.`
+    : `- One sharp, earned pattern beats five shallow ones. Fewer is better. Returning two patterns is a good outcome. Returning zero is an acceptable outcome.`;
+
+  const episodesTail = isEarly
+    ? `A single episode is enough to raise a tentative observation here — cite its entry_id and frame it as a first impression from one moment, never a proven link.`
+    : `If two or more episodes share a move and share an outcome, that is your strongest available pattern — cite both entry_ids and say which move preceded which outcome. Do not claim a link from a single episode.`;
+
   const deltaBlock = (measuredDeltas || []).length ? `
 
 MEASURED DELTAS — computed arithmetically from a guided exercise's own
@@ -1139,14 +1186,14 @@ ${exclusions.map((e) => `- ${e}`).join("\n")}` : "";
 
 ${SPILR_VOICE}
 
-TASK — find at most ${MAX_HYPOTHESES} patterns across these structured notes from one person's journal (most recent first). Each note is already distilled — reason over it, do not ask for more.
+${taskLine}
 
 HARD RULES:
 - Ground every pattern in the person's OWN words. "evidence" quotes must be copied verbatim from the notes; never invent or paraphrase.
 - Every "entry_id" you cite MUST be one of the entry_id values present in the NOTES below. Never invent an id.
 - Hedged, state/season language: "this week X keeps showing up — maybe temporary, maybe worth watching". NEVER identity language ("you are someone who…"), NEVER clinical or diagnostic terms.
 - Prefer the EXCEPTION: the day a hard pattern softened is the most valuable thing you can surface.
-- One sharp, earned pattern beats five shallow ones. Fewer is better. Returning two patterns is a good outcome. Returning zero is an acceptable outcome.
+${volumeRule}
 
 SPECIFICITY CONTRACT — this is the bar, and it is the whole job:
 - The "title" must name a CONCRETE trigger, situation, person, or time — not a
@@ -1165,10 +1212,7 @@ SPECIFICITY CONTRACT — this is the bar, and it is the whole job:
 
 USE THE EPISODES. Each note may carry "episodes": situation → emotions → the
 move they made → what they needed → how it turned out. Episodes are the only
-place a real action→outcome claim can come from. If two or more episodes share a
-move and share an outcome, that is your strongest available pattern — cite both
-entry_ids and say which move preceded which outcome. Do not claim a link from a
-single episode.${deltaBlock}${absenceBlock}${exclusionBlock}
+place a real action→outcome claim can come from. ${episodesTail}${deltaBlock}${absenceBlock}${exclusionBlock}
 
 NOTES:
 ${JSON.stringify(analysesForModel, null, 2)}
@@ -1575,7 +1619,14 @@ async function mineHypothesesForUser(db, uid, now) {
     // unsatisfiable by construction, and the entire absence path dead-ended on
     // this line: the arithmetic ran, the prompt got its shortlist, the model
     // answered, and every absence was silently dropped one step before writing.
-    const needsCounter = c_patternTypeNeedsCounterEvidence(patternType);
+    // The counter-example requirement is conditioned on corpus size: below
+    // CE_MIN_CORPUS there aren't enough un-cited notes for a counter-example to
+    // exist, so demanding one here is unsatisfiable and dropped every candidate
+    // (see CE_MIN_CORPUS). Early, grounded-but-untested claims are still written
+    // — they must cite ≥1 real evidence quote (next line) and pass the lint /
+    // risk gates above, and the client frames them as "still forming".
+    const corpusBigEnough = analysesForModel.length >= CE_MIN_CORPUS;
+    const needsCounter = corpusBigEnough && c_patternTypeNeedsCounterEvidence(patternType);
     if (evidence.length === 0) continue;
     if (needsCounter && counterEvidence.length === 0) continue;
 
@@ -1842,7 +1893,7 @@ async function mineHypothesesForUser(db, uid, now) {
   // needs to stop describing a season that has ended, never decayed at all.
 
   await batch.commit();
-  console.log("mine", { uid, written, weakened, dropped, absences: absences.length });
+  console.log("mine", { uid, corpus: analysesForModel.length, raw: raw.length, candidates: candidates.length, written, weakened, dropped, absences: absences.length });
   await updateSelfModel(db, uid, snap.size, now);
 
   // Marked LAST, deliberately.
@@ -3163,6 +3214,8 @@ function buildSignalsBlockForFormulation(analyses, entryDates, limit) {
   return JSON.stringify(rendered, null, 2);
 }
 
+// Prompt ASK's legacy ENTRIES block (buildAskEntriesBlock) lives in ./lib/ask.
+
 /** Prompt F's CANDIDATES block — what statistics found (candidates.js +
  *  observations.js's cooccurrences/exceptions), capped small per type. The
  *  model decides what, if anything, these mean; it may reject any of them. */
@@ -3705,7 +3758,8 @@ exports.mirrorAsk = onRequest(
     region: REGION,
     secrets: [GEMINI_KEY],
     cors: true,
-    timeoutSeconds: 30,
+    // A whole-journal Ask is a ~30k-token prompt (lib/ask.js).
+    timeoutSeconds: 60,
     memory: "256MiB",
     maxInstances: 10,
     invoker: "public",
@@ -3746,11 +3800,24 @@ exports.mirrorAsk = onRequest(
     // Rule 8, same as everywhere else: crisis content gets no reflection —
     // the question is user-authored text and gets the same gate an entry
     // does. No model call at all.
+    const crisisResponse = {
+      answer: "That's a heavier question than I can answer from the entries alone.",
+      citations: [],
+      crisis: true,
+    };
     if (containsCrisisSignal(question)) {
-      res.status(200).json({
-        answer: "That's a heavier question than I can answer from the entries alone.",
-        citations: [],
-      });
+      res.status(200).json(crisisResponse);
+      return;
+    }
+
+    // ask-v2: the device sends the passages it retrieved from its own index
+    // (see lib/ask.js for why). Passages are user-authored text too, so each
+    // one gets the same crisis gate; a flagged passage is dropped, never
+    // reflected on.
+    const askReq = sanitizeAskRequest(req.body);
+    const passages = askReq.passages.filter((p) => !containsCrisisSignal(p.text));
+    if (askReq.hasPassages && passages.length === 0 && askReq.passages.length > 0) {
+      res.status(200).json(crisisResponse);
       return;
     }
 
@@ -3761,41 +3828,148 @@ exports.mirrorAsk = onRequest(
       return;
     }
 
-    const claimed = await claimAskCall(db, uid, new Date());
-    if (!claimed) {
-      res.status(402).json({ error: "Daily Ask limit reached" });
+    const userRef = db.collection("users").doc(uid);
+
+    if (askReq.hasPassages) {
+      const kind = askReq.kind || (looksLikeSelfQuestion(question) ? "self" : "recall");
+      // Nothing on the device matched. Say so — and don't spend a model call
+      // or one of today's Asks finding that out.
+      if (passages.length === 0) {
+        res.status(200).json({ answer: "", citations: [], notFound: true, promptVersion: ASK_V2_PROMPT_VERSION });
+        return;
+      }
+      if (!(await claimAskCall(db, uid, new Date()))) {
+        res.status(402).json({ error: "Daily Ask limit reached" });
+        return;
+      }
+      try {
+        let modelBlock = "";
+        let itemCount = 0;
+        if (kind === "self") {
+          const itemsSnap = await userRef.collection("personModel").limit(PERSON_MODEL_ITEM_LIMIT).get();
+          const items = itemsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          itemCount = items.length;
+          modelBlock = buildAskModelBlock(items, passages, { displayTitleFor, confidenceBandFor });
+        }
+        const prompt = buildAskPromptV2({
+          safetyRules: SAFETY_RULES, question, kind, modelBlock,
+          passagesBlock: buildAskPassagesBlock(passages), today: askReq.today,
+          // Not "entire" any more if the crisis gate above dropped passages.
+          wholeJournal: askReq.wholeJournal && passages.length === askReq.passages.length,
+        });
+        const output = await callGeminiJSON(prompt, { maxTokens: 700, temperature: 0.2 }, uid, "mirror_ask_v2");
+
+        // Same self-heal as the legacy path: a self question on an empty
+        // Person Model kicks a background formulation. runPersonModelForUser
+        // carries its own maturity/cadence/crisis guards.
+        if (kind === "self" && itemCount === 0) {
+          runPersonModelForUser(db, uid, new Date())
+            .catch((e) => console.error("mirrorAsk: background personModel failed", { uid, error: String(e) }));
+        }
+
+        res.status(200).json({ ...finalizeAskResponse(output, passages), kind });
+      } catch (e) {
+        console.error("mirrorAsk v2 error", { uid, error: String(e) });
+        res.status(500).json({ error: "Ask failed" });
+      }
       return;
     }
 
+    // ── Legacy path (app builds before ask-v2): answer over entryAnalyses. ──
     try {
-      const userRef = db.collection("users").doc(uid);
-      const itemsSnap = await userRef.collection("personModel").limit(PERSON_MODEL_ITEM_LIMIT).get();
+      // The abstracted model (patterns) AND the entry analyses (what actually
+      // happened), in parallel. The Person Model alone can't answer a specific
+      // recall question ("my fights with my wife") — those live in the entries,
+      // which are encrypted at rest, so entryAnalyses (the server-readable
+      // distillation Prompt A already wrote) is as close as the server can get.
+      const [itemsSnap, factsSnap, analysesSnap] = await Promise.all([
+        userRef.collection("personModel").limit(PERSON_MODEL_ITEM_LIMIT).get(),
+        userRef.collection("derived").doc("facts").get(),
+        userRef.collection("entryAnalyses")
+          .orderBy("createdAt", "desc").limit(DERIVED_READ_LIMIT).get(),
+      ]);
       const items = itemsSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
         .filter((it) => it.status !== "retired");
-      const modelBlock = buildCurrentModelBlockForFormulation(items);
 
-      const prompt = buildAskPrompt({ safetyRules: SAFETY_RULES, question, modelBlock });
-      const output = await callGeminiJSON(prompt, { maxTokens: 400, temperature: 0.2 }, uid, "mirror_ask_v31");
+      const entryDates = (factsSnap.exists && factsSnap.data().entryDates) || {};
+      const analyses = analysesSnap.docs.map((d) => {
+        const x = d.data();
+        return { ...x, entryId: x.entryId || d.id, entryCreatedAt: toDate(x.entryCreatedAt) };
+      });
+      const kind = looksLikeSelfQuestion(question) ? "self" : "recall";
+      const { block: entriesBlock, textById: entryTextById, matched } =
+        buildAskEntriesBlock(analyses, entryDates, question, { kind });
 
-      // Ground the receipts before showing them. The analytical ANSWER is the
-      // product here and passes through untouched — but each citation is
-      // rendered under a "FROM YOUR ENTRIES" header, i.e. attributed to the
-      // user's own words, so an invented one puts words in their mouth. The Ask
-      // prompt is handed only each item's text (buildCurrentModelBlockForFormulation
-      // → displayTitleFor), so a citation is trustworthy only when it (a) names a
-      // real, non-retired item that was actually in the prompt and (b) quotes
-      // text that verbatim-overlaps that item. Anything else is dropped; if none
-      // survive we send [], and the client renders no receipts rather than fake
-      // ones. Mirrors the daily-reading grounding (hasVerbatimOverlap).
+      // A recall question that matched no entry used to be padded with the 12
+      // most recent analyses + the whole Person Model, and the model answered
+      // from those — confidently and wrongly. Now: not found, no model call.
+      // (Old clients render `answer` verbatim, hence the plain status line.)
+      const notFoundLegacy = {
+        answer: "I couldn't find anything about that in your journal.",
+        citations: [], notFound: true, promptVersion: ASK_V31_PROMPT_VERSION,
+      };
+      if (kind === "recall" && matched === 0) {
+        res.status(200).json(notFoundLegacy);
+        return;
+      }
+
+      if (!(await claimAskCall(db, uid, new Date()))) {
+        res.status(402).json({ error: "Daily Ask limit reached" });
+        return;
+      }
+
+      // Recall questions don't get the Person Model: handed 60 theories and a
+      // thin set of entries, the model answered from the theories.
+      const modelBlock = kind === "self"
+        ? buildCurrentModelBlockForFormulation(items.filter((it) => it.userStatus !== "not_me"))
+        : "(not used for this question)";
+      const prompt = buildAskPrompt({ safetyRules: SAFETY_RULES, question, modelBlock, entriesBlock });
+      const output = await callGeminiJSON(prompt, { maxTokens: 600, temperature: 0.2 }, uid, "mirror_ask_v31");
+
+      // Heal an empty Person Model in the background. A returning user on a fresh
+      // install (or anyone before their first nightly) has no personModel items,
+      // and the client's on-open refreshDerived never runs Prompt F — so without
+      // this the model only ever fills overnight. This turn still answers from the
+      // entry evidence above, so we don't await it; runPersonModelForUser carries
+      // its own maturity/facts/cadence/crisis guards, making repeat calls safe
+      // and self-cooling. Fire only when it could actually do something.
+      if (items.length === 0 && analyses.length >= MIN_ANALYSES && factsSnap.exists) {
+        runPersonModelForUser(db, uid, new Date())
+          .catch((e) => console.error("mirrorAsk: background personModel failed", { uid, error: String(e) }));
+      }
+
+      // Ground the receipts before showing them — each citation is rendered
+      // under a "FROM YOUR ENTRIES" header, i.e. attributed to the user's own
+      // words, so an invented one puts words in their mouth. A citation is
+      // trustworthy only when it (a) names a real source that was actually in
+      // the prompt and (b) quotes text that verbatim-overlaps that source.
       const itemTextById = new Map(items.map((it) => [it.id, displayTitleFor(it)]));
       const rawCitations = Array.isArray(output && output.citations) ? output.citations : [];
       const citations = rawCitations
-        .filter((c) => c && c.itemId && itemTextById.has(c.itemId) && c.quote &&
-          hasVerbatimOverlap(itemTextById.get(c.itemId), String(c.quote), 3))
+        .map((c) => {
+          if (!c || !c.itemId || !c.quote) return null;
+          const q = String(c.quote);
+          if (kind === "self" && itemTextById.has(c.itemId) &&
+              hasVerbatimOverlap(itemTextById.get(c.itemId), q, 3)) {
+            return { itemId: c.itemId, quote: c.quote, date: c.date || null };
+          }
+          if (entryTextById.has(c.itemId) &&
+              hasVerbatimOverlap(entryTextById.get(c.itemId), q, 3)) {
+            return { itemId: c.itemId, quote: c.quote, date: entryDates[c.itemId] || null };
+          }
+          return null;
+        })
+        .filter(Boolean)
         .slice(0, 3);
 
+      // No receipt survived → the answer has nothing behind it. Withhold it.
+      if (citations.length === 0 || !(output && output.answer)) {
+        res.status(200).json(notFoundLegacy);
+        return;
+      }
+
       res.status(200).json({
-        answer: (output && output.answer) || "",
+        answer: output.answer,
         citations,
         promptVersion: ASK_V31_PROMPT_VERSION,
       });
@@ -3956,25 +4130,6 @@ exports.generateWeeklyLetters = onSchedule(
   }
 );
 
-exports.generateDailyReadingPush = onSchedule(
-  {
-    // Hourly, not a fixed UTC cron — dispatchUserWork's dailyReading branch
-    // filters to each user's own local morning hour via localWeekdayAndHour,
-    // so the dispatcher needs to run every hour to catch every timezone's
-    // window exactly once.
-    schedule: "0 * * * *",
-    timeZone: "Etc/UTC",
-    region: REGION,
-    timeoutSeconds: 120,
-    memory: "256MiB",
-    maxInstances: 1,
-  },
-  async () => {
-    await enqueueNextPage("dailyReading", null, new Date().toISOString());
-    console.log("generateDailyReadingPush kicked off");
-  }
-);
-
 /** Sends `facts.unlock.next.hint` as a push, at most once every
  *  UNLOCK_NUDGE_DAYS. Never throws — a push failure must not fail the job. */
 async function maybeSendUnlockNudge(db, uid, now) {
@@ -4046,65 +4201,6 @@ exports.buildUserWeeklyLetter = onTaskDispatched(
     } catch (e) {
       console.error("buildUserWeeklyLetter error", { uid, error: String(e) });
       throw e;
-    }
-  }
-);
-
-/** The per-user worker for the daily reading push. One user, one invocation.
- *  Fires at the user's local morning hour — well after the nightly worker
- *  (04:00 UTC) has usually already written today's `readings/{date}` doc via
- *  computeUserDerived/runDerivedForUser. Only recomputes it on demand as a
- *  fallback for timezones where local morning falls before that run reaches
- *  today's date. Never puts the read's line in the push payload — the
- *  curiosity gap is the whole point (see sendPushToUser). */
-exports.sendDailyReadingPush = onTaskDispatched(
-  {
-    region: REGION,
-    // NO GEMINI_KEY — this only ever falls back to the deterministic
-    // (allowModel:false) selection, same as computeUserDerived. Any model
-    // line is a bonus the nightly mine may have already added to the doc;
-    // this worker never asks for one itself.
-    timeoutSeconds: 120,
-    // Matches computeUserDerived's budget (index.js's `runDerivedForUser`
-    // caller), not the 256MiB other lightweight dispatch-only workers use —
-    // the fallback path here runs that exact same full derived pipeline
-    // (facts -> observations -> decay -> threads -> select -> firstSeven) for
-    // a user whose local morning falls before the nightly run reaches today's
-    // date. Under-provisioning it risked an OOM that maxAttempts:3 would then
-    // retry three times over.
-    memory: "512MiB",
-    retryConfig: { maxAttempts: 3, minBackoffSeconds: 30, maxDoublings: 2 },
-    rateLimits: { maxConcurrentDispatches: 20, maxDispatchesPerSecond: 10 },
-  },
-  async (req) => {
-    const uid = req.data && req.data.uid;
-    if (!uid) return;
-    const now = req.data.runDate ? new Date(req.data.runDate) : new Date();
-    const db = admin.firestore();
-    try {
-      const userSnap = await db.collection("users").doc(uid).get();
-      const tz = (userSnap.exists && userSnap.data().timezone) || "UTC";
-      const todayKey = localDateParts(now, tz).dateKey;
-      const existing = await db.collection("users").doc(uid)
-        .collection("readings").doc(todayKey).get();
-      const reading = existing.exists ? existing.data()
-        : (await runDerivedForUser(db, uid, now)).reading;
-
-      if (!reading || reading.silence || !reading.line) {
-        console.log("dailyReadingPush skipped", {
-          uid, reason: reading ? reading.reason : "no_reading",
-        });
-        return;
-      }
-      await sendPushToUser(db, uid, {
-        title: "Spilr",
-        body: "Today's read is ready.",
-        data: { type: "daily_reading", localDate: reading.date },
-      });
-      console.log("dailyReadingPush sent", { uid, date: reading.date });
-    } catch (e) {
-      console.error("sendDailyReadingPush error", { uid, error: String(e) });
-      throw e; // let Cloud Tasks retry with backoff
     }
   }
 );
