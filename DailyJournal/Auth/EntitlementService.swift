@@ -29,6 +29,12 @@ final class EntitlementService: ObservableObject {
 
     static let shared = EntitlementService()
     private init() {
+        aiAccessBlockedReason = UserDefaults.standard.string(forKey: Self.aiAccessBlockedReasonKey)
+        if let data = UserDefaults.standard.data(forKey: Self.previewStatusKey),
+           let s = try? JSONDecoder().decode(PreviewStatus.self, from: data) {
+            previewStatus = s
+        }
+        lastAuthUid = Auth.auth().currentUser?.uid
         observeCustomerInfo()
         observeAuth()
     }
@@ -45,12 +51,40 @@ final class EntitlementService: ObservableObject {
     /// DEBUG-only: set by the UI tests' fixture store after a "purchase".
     @Published private(set) var debugProGranted = false
 
+    /// The reason a paywall-warranting 402 last gave ("preview_ended" / "expired"),
+    /// or nil when AI access is believed usable. Persisted so the gate survives a
+    /// relaunch — see `canUseAI`. This is a UX cache only, NOT a security boundary:
+    /// the server (functions/lib/entitlement.js) still enforces on every call. A
+    /// stale "blocked" here only costs one doomed call that re-confirms via 402;
+    /// a stale "usable" is caught server-side.
+    @Published private(set) var aiAccessBlockedReason: String?
+
+    private static let aiAccessBlockedReasonKey = "aiAccessBlockedReason"
+
+    /// The user's AI preview state, mirrored from the server's `X-Spilr-Preview-*`
+    /// headers (see `AIService` + functions/lib/entitlement.js). UX-only, persisted
+    /// so Profile is correct on a cold launch before any AI call. Reset on sign-out
+    /// / account switch so a second account can't inherit the first's countdown.
+    @Published private(set) var previewStatus: PreviewStatus = .notStarted
+
+    private static let previewStatusKey = "previewStatus"
+
+    /// Tracks the signed-in uid so an account *switch* (not a relaunch with the
+    /// same user) resets the cached preview.
+    private var lastAuthUid: String?
+
     private var authHandle: AuthStateDidChangeListenerHandle?
 
     /// What every paywall/upsell decision should read.
     var hasProAccess: Bool {
         isPro || isOwner || debugProGranted || TestLaunchConfig.debugBuildBypassesPaywall
     }
+
+    /// UX-only gate for *proactively* deciding whether to fire an AI call or show
+    /// the paywall on tap. False means "we already know this call will 402, so
+    /// don't fire it — present the paywall instead". Never a security boundary;
+    /// the server remains the real enforcer. Pro/owner/debug always pass.
+    var canUseAI: Bool { hasProAccess || aiAccessBlockedReason == nil }
 
     /// Label for Profile's Pro row.
     var accessLabel: String {
@@ -69,6 +103,7 @@ final class EntitlementService: ObservableObject {
         do {
             let info = try await Purchases.shared.customerInfo()
             isPro = info.entitlements[Self.proEntitlementId]?.isActive == true
+            if isPro { clearAIAccessBlock(); reflectPaidIfNotOwner() }
         } catch {
             AnalyticsManager.shared.trackError(error, context: "entitlement_refresh_failed")
         }
@@ -81,7 +116,47 @@ final class EntitlementService: ObservableObject {
     ///                                never show a paywall for that
     func noteAIBudgetExceeded(reason: String?) {
         guard Self.budgetReasonWarrantsPaywall(reason) else { return }
+        // Cache the verdict so every later tap gates proactively (no more doomed
+        // calls) and the locked surfaces render without waiting on a 402.
+        cacheAIAccessBlock(reason: reason)
         PaywallPresenter.present(.aiLimit)
+    }
+
+    /// Persists the blocked verdict behind `canUseAI`. Pro users are never
+    /// blocked (`canUseAI` short-circuits on `hasProAccess`), but we still store
+    /// the reason so a later lapse surfaces correctly.
+    func cacheAIAccessBlock(reason: String?) {
+        guard Self.budgetReasonWarrantsPaywall(reason) else { return }
+        aiAccessBlockedReason = reason
+        UserDefaults.standard.set(reason, forKey: Self.aiAccessBlockedReasonKey)
+    }
+
+    /// Records the preview status read from a `geminiProxy` response's headers
+    /// (`AIService.parsePreviewHeaders`). Server truth; overrides local guesses.
+    func notePreviewStatus(_ status: PreviewStatus) {
+        previewStatus = status
+        persistPreviewStatus()
+    }
+
+    private func persistPreviewStatus() {
+        if let data = try? JSONEncoder().encode(previewStatus) {
+            UserDefaults.standard.set(data, forKey: Self.previewStatusKey)
+        }
+    }
+
+    /// Sign-out / account switch: a different (or absent) account must not inherit
+    /// the previous user's preview countdown.
+    private func resetPreviewStatus() {
+        previewStatus = .notStarted
+        UserDefaults.standard.removeObject(forKey: Self.previewStatusKey)
+    }
+
+    /// Clears the cached block — called when the user becomes Pro so a fresh
+    /// subscription immediately restores every AI surface.
+    func clearAIAccessBlock() {
+        guard aiAccessBlockedReason != nil else { return }
+        aiAccessBlockedReason = nil
+        UserDefaults.standard.removeObject(forKey: Self.aiAccessBlockedReasonKey)
     }
 
     /// Pure, so it's unit-tested: only "your free preview is over" earns a
@@ -102,7 +177,9 @@ final class EntitlementService: ObservableObject {
     private func observeCustomerInfo() {
         Task { [weak self] in
             for await info in Purchases.shared.customerInfoStream {
-                self?.isPro = info.entitlements[Self.proEntitlementId]?.isActive == true
+                let active = info.entitlements[Self.proEntitlementId]?.isActive == true
+                self?.isPro = active
+                if active { self?.clearAIAccessBlock(); self?.reflectPaidIfNotOwner() }
             }
         }
     }
@@ -110,11 +187,36 @@ final class EntitlementService: ObservableObject {
     private func observeAuth() {
         updateOwner(Auth.auth().currentUser)
         authHandle = Auth.auth().addStateDidChangeListener { [weak self] _, user in
-            Task { @MainActor in self?.updateOwner(user) }
+            Task { @MainActor in self?.handleAuthChange(user) }
         }
+    }
+
+    /// Resets the cached preview only when the signed-in account actually changes
+    /// (sign-out or switch) — a relaunch with the same user keeps the persisted
+    /// status. Then refreshes owner state.
+    private func handleAuthChange(_ user: User?) {
+        let uid = user?.uid
+        if uid != lastAuthUid {
+            lastAuthUid = uid
+            resetPreviewStatus()
+        }
+        updateOwner(user)
     }
 
     private func updateOwner(_ user: User?) {
         isOwner = OwnerAccess.isOwner(email: user?.email, uid: user?.uid)
+        if isOwner, previewStatus.state != .owner {
+            previewStatus = PreviewStatus(state: .owner)
+            persistPreviewStatus()
+        }
+    }
+
+    /// Reflect an active paid subscription locally so Profile reads "You're on
+    /// Spilr Pro" before the next AI call's headers confirm it. Keeps any plan /
+    /// renewal detail already cached.
+    private func reflectPaidIfNotOwner() {
+        guard !isOwner else { return }
+        previewStatus = PreviewStatus(state: .paid, planLabel: previewStatus.planLabel, renewsAt: previewStatus.renewsAt)
+        persistPreviewStatus()
     }
 }
