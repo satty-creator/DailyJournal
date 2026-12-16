@@ -252,6 +252,16 @@ final class TemplateRunnerViewModel: ObservableObject {
         service.createEntry(entry)
         clearDraft()
 
+        // A good moment to ask for an App Store review — asked once, after the
+        // third saved entry. See ReviewRequestManager.
+        ReviewRequestManager.shared.recordEntrySaved()
+
+        // Funnel milestone — identifiers/counts only, never entry content.
+        AnalyticsManager.shared.trackTemplateCompleted(
+            templateId: template.id,
+            stepCount: template.steps.count
+        )
+
         EntryEnrichment.run(
             entryId: entry.id,
             userId: userId,

@@ -400,6 +400,9 @@ struct OnboardingView: View {
             duration: Date().timeIntervalSince(startedAt),
             wroteFirstEntry: wroteEntry
         )
+        if !wroteEntry {
+            AnalyticsManager.shared.trackOnboardingSkipped()
+        }
         onComplete()
     }
 }
