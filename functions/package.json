@@ -3,7 +3,7 @@
   "description": "Server-side Gemini proxy for ninety",
   "main": "index.js",
   "engines": {
-    "node": "20"
+    "node": "24"
   },
   "scripts": {
     "serve": "firebase emulators:start --only functions",
