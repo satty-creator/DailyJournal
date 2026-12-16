@@ -6,15 +6,18 @@
 //  personal intake before the paywall, not a 3-tap skim):
 //
 //    0. Welcome       — a 3-card tour: write/talk, Spilr asks, it remembers.
-//    1. Goals         — "What brings you here, really?": multi-select.
-//    2. Struggle      — "What's hard right now?": a chip + optional free text.
-//    3. People        — "Who's in your life?": optional, skippable chips.
-//    4. Baseline      — "How heavy do things feel lately?": 0–10, logged to
+//    1. Vibe          — "Pick your vibe": a theme grid that applies live via
+//                        `ThemeManager.select(_:)`. Makes the app feel personal
+//                        before a word is written; default `.bloom`, no skip.
+//    2. Goals         — "What brings you here, really?": multi-select.
+//    3. Struggle      — "What's hard right now?": a chip + optional free text.
+//    4. People        — "Who's in your life?": optional, skippable chips.
+//    5. Baseline      — "How heavy do things feel lately?": 0–10, logged to
 //                        `MoodLogService` as the first point on the Mirror
 //                        tab's heaviness chart.
-//    5. Tone          — "When Spilr speaks back…", pre-selected from goals.
-//    6. Consent       — AI consent, asked plainly, as an equal choice.
-//    7. First entry   — a fixed opening line (see `openingQuestion` below —
+//    6. Tone          — "When Spilr speaks back…", pre-selected from goals.
+//    7. Consent       — AI consent, asked plainly, as an equal choice.
+//    8. First entry   — a fixed opening line (see `openingQuestion` below —
 //                        deliberately NOT AI-written; see its doc comment),
 //                        opening `TemplateRunnerView` on a guided thought
 //                        record with a 0–10 rating before and after.
@@ -26,8 +29,8 @@
 //  do this later" (on step 7, or backing out of the guided entry) goes
 //  straight to Home instead — see `finishOnboarding`.
 //
-//  Theme picking is deliberately NOT asked here — it's changeable any time
-//  from Profile → Appearance (default `.bloom`).
+//  Theme picking is the "Vibe" step above (step 1) and stays changeable any
+//  time from Profile → Appearance (default `.bloom`).
 //
 //  The intake answers are persisted via `OnboardingIntent` and read by
 //  `SpilrVoice.intentContext()` on every AI prompt thereafter, and (for the
@@ -78,6 +81,21 @@ extension UserDefaults {
         get { bool(forKey: Self.calendarConsentAskedKey) }
         set { set(newValue, forKey: Self.calendarConsentAskedKey) }
     }
+
+    /// Unix time (seconds) onboarding last finished. The first-entry celebration
+    /// in `HomeView` only fires for an entry created at/after this instant — so a
+    /// lone *pre-existing* entry (one left in the Firestore account by an earlier
+    /// install) is never re-celebrated. Firestore entries survive a reinstall but
+    /// the device-local `spilr.firstEntryCelebrationShown` flag does not, so
+    /// without this stamp a fresh install would congratulate an old orphan the
+    /// moment Home appears. `0` (key absent, e.g. installs that onboarded before
+    /// this existed) means "no stamp" — `HomeView` then falls back to the prior
+    /// count-only behaviour so a genuine first entry still gets celebrated.
+    static let firstEntryEligibleAfterKey = "spilr.firstEntryEligibleAfter"
+    var firstEntryEligibleAfter: Double {
+        get { double(forKey: Self.firstEntryEligibleAfterKey) }
+        set { set(newValue, forKey: Self.firstEntryEligibleAfterKey) }
+    }
 }
 
 // MARK: - Onboarding container
@@ -91,7 +109,7 @@ struct OnboardingView: View {
     let onComplete: () -> Void
 
     private enum Step: Int {
-        case welcome, goals, struggle, people, baseline, tone, consent, firstEntryIntro
+        case welcome, vibe, goals, struggle, people, baseline, tone, consent, firstEntryIntro
     }
 
     /// The guided first entry's opening line — deliberately fixed, not
@@ -108,6 +126,12 @@ struct OnboardingView: View {
         "What's on your mind right now? Tell me what you're working through: a worry, a task you're stuck on, a decision or just a brain dump. I'll follow your lead."
 
     @EnvironmentObject private var authViewModel: AuthViewModel
+    /// Observed so the onboarding surface re-themes live when the Vibe step
+    /// changes the palette. RootView no longer force-rebuilds this subtree on a
+    /// theme change (that reset `step` to the first screen); instead this body
+    /// re-evaluates on `themeID`, picking up the new `AppTheme.*` colours, while
+    /// the step state survives. Injected by RootView.
+    @EnvironmentObject private var themeManager: ThemeManager
     @State private var step: Step = .welcome
     @State private var selectedGoals: Set<JournalGoal> = OnboardingIntent.selectedGoals
     @State private var struggle: String? = OnboardingIntent.struggle
@@ -117,6 +141,12 @@ struct OnboardingView: View {
     @State private var selectedTone: SpilrTone = OnboardingIntent.tone
     @State private var userPickedTone = false
     @State private var startedAt = Date()
+
+    /// Set when the user taps "Skip all" on any intake step. It jumps to the
+    /// consent step (AI consent is never silently defaulted), and this flag
+    /// tells `handleConsentDecided` to finish onboarding straight after instead
+    /// of advancing to the guided first entry. See `skipAll()`.
+    @State private var skippingAll = false
 
     @State private var showingGuidedEntry = false
     @State private var guidedEntryTemplate: JournalTemplate?
@@ -135,28 +165,35 @@ struct OnboardingView: View {
             Group {
                 switch step {
                 case .welcome:
-                    WelcomeStepView(onNext: { advance(to: .goals) })
+                    WelcomeStepView(onNext: { advance(to: .vibe) })
+                case .vibe:
+                    VibeStepView(onNext: { advance(to: .goals) }, onSkipAll: skipAll)
                 case .goals:
-                    GoalsStepView(selectedGoals: $selectedGoals, onNext: advanceFromGoals)
+                    GoalsStepView(selectedGoals: $selectedGoals, onNext: advanceFromGoals, onSkipAll: skipAll)
                 case .struggle:
                     StruggleStepView(
                         goals: selectedGoals,
                         struggle: $struggle,
                         struggleDetail: $struggleDetail,
                         onBack: { advance(to: .goals) },
-                        onNext: advanceFromStruggle
+                        onNext: advanceFromStruggle,
+                        onSkip: skipStruggle,
+                        onSkipAll: skipAll
                     )
                 case .people:
                     PeopleStepView(
                         people: $people,
                         onBack: { advance(to: .struggle) },
-                        onNext: advanceFromPeople
+                        onNext: advanceFromPeople,
+                        onSkipAll: skipAll
                     )
                 case .baseline:
                     BaselineStepView(
                         baseline: $baseline,
                         onBack: { advance(to: .people) },
-                        onNext: advanceFromBaseline
+                        onNext: advanceFromBaseline,
+                        onSkip: skipBaseline,
+                        onSkipAll: skipAll
                     )
                 case .tone:
                     ToneStepView(
@@ -164,7 +201,8 @@ struct OnboardingView: View {
                         selectedTone: $selectedTone,
                         userPickedTone: $userPickedTone,
                         onBack: { advance(to: .baseline) },
-                        onNext: advanceFromTone
+                        onNext: advanceFromTone,
+                        onSkipAll: skipAll
                     )
                 case .consent:
                     ConsentStepView(
@@ -270,6 +308,37 @@ struct OnboardingView: View {
 
     private func advanceFromTone() {
         OnboardingIntent.tone = selectedTone
+        // Reaching consent through the normal flow (not "Skip all") means the
+        // user is completing the intake — clear any stale skip-all latch so
+        // consent leads on to the guided first entry, not straight to Home.
+        skippingAll = false
+        advance(to: .consent)
+    }
+
+    // MARK: - Skips
+
+    /// Per-step skip for Struggle: drop any answer and move on. Reuses
+    /// `advanceFromStruggle` so there's a single persistence path — with the
+    /// bindings cleared it persists "no struggle" and skips the analytics event.
+    private func skipStruggle() {
+        struggle = nil
+        struggleDetail = ""
+        advanceFromStruggle()
+    }
+
+    /// Per-step skip for Baseline: no heaviness reading is logged (the mood log
+    /// write in `advanceFromBaseline` is gated on a non-nil baseline).
+    private func skipBaseline() {
+        baseline = nil
+        advanceFromBaseline()
+    }
+
+    /// "Skip all": abandon the rest of the intake, but still ask AI consent
+    /// (never silently defaulted) before dropping the user on Home. The flag is
+    /// read by `handleConsentDecided`. Routes through the normal consent step so
+    /// its own decision + `OnboardingLifeContextSeed` still run.
+    private func skipAll() {
+        skippingAll = true
         advance(to: .consent)
     }
 
@@ -278,7 +347,11 @@ struct OnboardingView: View {
         if !uid.isEmpty {
             Task { await OnboardingLifeContextSeed.run(userId: uid) }
         }
-        advance(to: .firstEntryIntro)
+        if skippingAll {
+            finishOnboarding(wroteEntry: false)
+        } else {
+            advance(to: .firstEntryIntro)
+        }
     }
 
     // MARK: - Opening question
@@ -311,17 +384,19 @@ struct OnboardingView: View {
 
     // MARK: - Finish
 
-    /// Only a completed guided first entry queues the Spilr Pro paywall —
-    /// "the app earns the paywall first". Skipping (here, or by backing out
-    /// of the guided entry without saving) goes straight to Home; the AI-limit
-    /// and Profile paywall triggers are unaffected.
+    /// Onboarding no longer queues a Spilr Pro paywall after the first entry —
+    /// the user lands on Home uninterrupted. Subscription plans stay reachable
+    /// in Profile, and the contextual paywall still shows on an explicit gated
+    /// tap (Daily Chat, Mirror Ask). See `profileintelligenceprd`/onboarding.
     private func finishOnboarding(wroteEntry: Bool) {
-        if wroteEntry {
-            PaywallPresenter.hasPendingOnboardingPaywall = true
-        }
+        // Stamp the moment onboarding finished so Home's first-entry celebration
+        // only fires for an entry written from here on — never a pre-existing
+        // orphan left in the account by an earlier install. See
+        // `firstEntryEligibleAfter`'s doc comment.
+        UserDefaults.standard.firstEntryEligibleAfter = Date().timeIntervalSince1970
         UserDefaults.standard.onboardingCompleted = true
         AnalyticsManager.shared.trackOnboardingCompleted(
-            totalSteps: 8,
+            totalSteps: 9,
             duration: Date().timeIntervalSince(startedAt),
             wroteFirstEntry: wroteEntry
         )

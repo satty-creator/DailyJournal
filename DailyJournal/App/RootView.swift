@@ -283,33 +283,6 @@ struct MainTabView: View {
             mirrorVM.setUserId(uid)
             await mirrorVM.load(showSpinner: false)
         }
-        .task {
-            await presentOnboardingPaywallIfPending()
-        }
-    }
-
-    /// The Spilr Pro paywall, once, right after onboarding. Waits for the AI
-    /// consent sheet (shown to every new user on first landing) to be answered
-    /// first, so the two never stack. Push permission is asked after the
-    /// paywall closes, not over it — HomeView holds its own ask while the
-    /// pending flag is set.
-    private func presentOnboardingPaywallIfPending() async {
-        // Claimed before the first `await`, so only one run can ever present.
-        guard PaywallPresenter.hasPendingOnboardingPaywall,
-              !PaywallPresenter.onboardingPaywallClaimed else { return }
-        PaywallPresenter.onboardingPaywallClaimed = true
-        await EntitlementService.shared.refresh()
-        while UserDefaults.standard.aiConsentGranted == nil {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            if Task.isCancelled { PaywallPresenter.onboardingPaywallClaimed = false; return }
-        }
-        // Let the tab view and any just-dismissed sheet settle.
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        if Task.isCancelled { PaywallPresenter.onboardingPaywallClaimed = false; return }
-        PaywallPresenter.present(.onboarding) {
-            PaywallPresenter.hasPendingOnboardingPaywall = false
-            PushNotificationManager.shared.requestAuthorization()
-        }
     }
 }
 

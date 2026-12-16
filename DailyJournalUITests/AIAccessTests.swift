@@ -4,38 +4,41 @@
 //
 //  Server-side enforcement, end to end: the emulator's geminiProxy runs the
 //  real Spilr Pro gate (functions/lib/entitlement.js). A user whose free
-//  preview is over gets a 402 and the app answers with the paywall; the
-//  owner never does.
+//  preview is over gets a 402. The app never auto-presents a paywall for
+//  that — the chat shows an inline "keep writing" notice and an unlock
+//  button, and the paywall appears only when the user taps unlock. The owner
+//  is never gated.
 //
 
 import XCTest
 
 final class AIAccessTests: SpilrUITestCase {
 
-    func testPreviewEndedUserGetsThePaywallFromDailyChat() {
+    func testPreviewEndedUserGetsNoAutoPaywallButCanUnlockFromChat() {
         launch(as: .previewEnded, onboardingDone: true)
         assertInMainApp()
 
-        // Whichever AI surface asks first gets the 402 — Home may call one on
-        // load before we ever open the chat. Either way the paywall appears
-        // exactly once (the 20h cooldown stops a second one).
-        var sawPaywall = false
-        func expectPaywall(timeout: TimeInterval) {
-            assertAppears("paywall.headline", timeout: timeout)
-            XCTAssertTrue(app.staticTexts["Your free preview has ended."].exists)
-            tap("paywall.notYet", timeout: 5)
-            sawPaywall = true
-        }
-        if element("paywall.headline").waitForExistence(timeout: 4) { expectPaywall(timeout: 1) }
+        // The 402 on the first AI call is cached silently — no paywall pops on
+        // its own anywhere (Home, or on load).
+        assertDoesNotAppear("paywall", within: 5)
 
         openChatFromHome()
         sendChatMessage("Long day. Mostly thinking about the interview.")
 
-        // 402 preview_ended → AIService → EntitlementService → paywall on top of chat.
-        if !sawPaywall { expectPaywall(timeout: 20) }
-        // Writing is never gated: the chat is still there and says so honestly.
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'keep writing'")).firstMatch
-                        .waitForExistence(timeout: 10))
+        // 402 preview_ended → inline notice, not a paywall. The notice says the
+        // preview ended but writing continues ("keep writing").
+        XCTAssertTrue(
+            app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'keep writing'")).firstMatch
+                .waitForExistence(timeout: 20),
+            "Expected the inline preview-ended notice, not an auto-paywall")
+        assertDoesNotAppear("paywall", within: 2)
+
+        // The explicit path is retained: tapping unlock presents the paywall.
+        app.buttons["Unlock replies with Spilr Pro"].firstMatch.tap()
+        assertAppears("paywall.headline", timeout: 10)
+        XCTAssertTrue(app.staticTexts["Your free preview has ended."].exists)
+        tap("paywall.notYet", timeout: 5)
+        assertInMainApp()
     }
 
     func testOwnerNeverSeesThePaywallAndGetsAIReplies() {

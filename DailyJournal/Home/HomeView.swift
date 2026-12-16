@@ -453,10 +453,7 @@ struct HomeView: View {
                 // very-first-entry case is handled at the celebration-sheet
                 // dismiss below (the ideal high-consent moment). iOS shows the
                 // system prompt only once regardless of how often this is called.
-                // Also held while the post-onboarding Spilr Pro paywall is
-                // pending — MainTabView asks for push once it closes, so the
-                // system alert never lands on top of the paywall.
-                if !vm.recentEntries.isEmpty && !PaywallPresenter.hasPendingOnboardingPaywall {
+                if !vm.recentEntries.isEmpty {
                     PushNotificationManager.shared.requestAuthorization()
                 }
             }

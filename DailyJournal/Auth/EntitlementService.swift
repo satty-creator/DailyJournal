@@ -111,15 +111,17 @@ final class EntitlementService: ObservableObject {
 
     /// Called by AIService when the server answers 402. `reason` is the
     /// server's (functions/lib/entitlement.js `decideAccess`):
-    ///   preview_ended / expired → the free preview is over: show the paywall
-    ///   daily_budget / surface_cap → a PAYING user hit today's safety cap:
-    ///                                never show a paywall for that
+    ///   preview_ended / expired → the free preview is over: cache the block
+    ///   daily_budget / surface_cap → a PAYING user hit today's safety cap
+    /// We never auto-present a paywall here. Expiry is surfaced quietly by the
+    /// preview-status UI (Mirror "insights paused" line, the one-time Home note,
+    /// Profile); the paywall appears only on an explicit gated tap
+    /// (`AIService.requireAIAccess`).
     func noteAIBudgetExceeded(reason: String?) {
         guard Self.budgetReasonWarrantsPaywall(reason) else { return }
         // Cache the verdict so every later tap gates proactively (no more doomed
         // calls) and the locked surfaces render without waiting on a 402.
         cacheAIAccessBlock(reason: reason)
-        PaywallPresenter.present(.aiLimit)
     }
 
     /// Persists the blocked verdict behind `canUseAI`. Pro users are never
