@@ -316,7 +316,7 @@ final class AIService {
 
             return insights
         } catch {
-            await AnalyticsManager.shared.trackAIInsightsFailed(error: error.localizedDescription)
+            await AnalyticsManager.shared.trackAIInsightsFailed(error: "\((error as NSError).domain):\((error as NSError).code)")
             throw error
         }
     }
