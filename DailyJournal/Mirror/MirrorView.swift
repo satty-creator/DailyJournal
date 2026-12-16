@@ -535,6 +535,7 @@ struct MirrorView: View {
     // Falls back to creating its own when used standalone (previews, deep links).
     @ObservedObject private var vm: MirrorViewModel
     @EnvironmentObject private var router: AppRouter
+    @StateObject private var entitlements = EntitlementService.shared
     @State private var showAsk = false
     @State private var showLetter = false
     /// The 7-entry "First Sketch" ceremony (FirstSketchView). Shown once, the
@@ -547,6 +548,38 @@ struct MirrorView: View {
         vm = viewModel ?? MirrorViewModel(userId: userId)
     }
 
+    /// The preview status line under the heading. Secondary text, no container or
+    /// icon (matches the 48h and expiry treatments); the whole line taps through
+    /// to the existing Pro screen when `tappable`.
+    @ViewBuilder
+    private func previewStatusLine(_ line: (text: String, tappable: Bool)) -> some View {
+        if line.tappable {
+            Button { PaywallPresenter.present(.aiLimit) } label: {
+                HStack(spacing: 6) {
+                    Text(line.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(AppTheme.inkSoft)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(AppTheme.inkSoft)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Text(line.text)
+                .font(.system(size: 13))
+                .foregroundStyle(AppTheme.inkSoft)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -556,6 +589,16 @@ struct MirrorView: View {
                     ProgressView("Reading your mirror\u{2026}")
                         .tint(AppTheme.terracotta)
                 } else {
+                  VStack(spacing: 0) {
+                    // Preview status, under the heading: a quiet end date in the
+                    // final 48h, or a tappable "insights paused" line after expiry.
+                    // Nothing otherwise. (See PreviewStatusCopy.mirrorLine.)
+                    if let line = PreviewStatusCopy.mirrorLine(
+                        entitlements.previewStatus,
+                        lastUpdate: vm.weeklyLetter?.generatedAt
+                    ) {
+                        previewStatusLine(line)
+                    }
                     // `onAsk` nil below the entry threshold — the card simply
                     // isn't rendered, same gate the old screen applied.
                     SelfModelView(
@@ -571,6 +614,7 @@ struct MirrorView: View {
                         moodPoints: vm.moodPoints
                     )
                     .refreshable { await vm.load() }
+                  }
                 }
             }
             .composeFAB(userId: vm.userId) { Task { await vm.load() } }

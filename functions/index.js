@@ -63,6 +63,7 @@ const {
 } = require("./lib/prompts");
 const {
   isOwnerToken, decideAccess, hasAIAccess, resolveAppUserId, entitlementUpdateFromEvent,
+  previewStatusFor, previewHeaders,
 } = require("./lib/entitlement");
 const { isStubEnabled, stubGeminiResponse } = require("./lib/geminiStub");
 const { buildAuthEmail, rewriteVerifyLink } = require("./lib/authEmail");
@@ -347,7 +348,11 @@ async function checkAIBudget(db, uid, surface, isOwner = false, opts = {}) {
     if (!data && !startPreview) {
       // No doc yet and we won't bootstrap one — treat as a not-yet-started
       // preview (allowed) without writing anything.
-      return decideAccess({ entitlement: "free" }, now.getTime(), surface, isOwner);
+      const freeData = { entitlement: "free" };
+      return {
+        ...decideAccess(freeData, now.getTime(), surface, isOwner),
+        previewStatus: previewStatusFor(freeData, now.getTime(), isOwner),
+      };
     }
 
     if (!data) {
@@ -386,7 +391,10 @@ async function checkAIBudget(db, uid, surface, isOwner = false, opts = {}) {
       }
     }
 
-    return decideAccess(data, now.getTime(), surface, isOwner);
+    return {
+      ...decideAccess(data, now.getTime(), surface, isOwner),
+      previewStatus: previewStatusFor(data, now.getTime(), isOwner),
+    };
   });
 }
 
@@ -515,6 +523,13 @@ exports.geminiProxy = onRequest(
     try {
       const budgetCheck = await checkAIBudget(admin.firestore(), uid, surface, isOwner);
       ledger = budgetCheck.ledger;
+      // Preview status for the client (so it can show "5 days left" / "ended"
+      // without reading aiUsage). Staged on `res` here so EVERY later return —
+      // the 402 below, the stub, and the real upstream 200 — carries it.
+      // Plan/renewal headers are intentionally omitted: the stored RevenueCat
+      // fields don't reliably give the billing interval or renew-vs-cancel, so
+      // the client shows "You're on Spilr Pro" without a false claim. (See ledger ruling.)
+      res.set(previewHeaders(budgetCheck.previewStatus));
       if (!budgetCheck.allowed) {
         // `reason` lets the client tell "your preview is over — here's Pro"
         // (preview_ended / expired) apart from "a paying user hit today's cap"

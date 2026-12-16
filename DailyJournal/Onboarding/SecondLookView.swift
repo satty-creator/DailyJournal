@@ -132,6 +132,7 @@ struct SecondLookView: View {
             SpilrHeardPlaceholder()
         } else if !insights.bullets.isEmpty {
             SpilrHeardCard(bullets: insights.bullets, question: insights.question)
+                .onAppear { AnalyticsManager.shared.trackFirstReflectionViewedOnce(source: "onboarding") }
         } else {
             whatYouWroteCard
         }

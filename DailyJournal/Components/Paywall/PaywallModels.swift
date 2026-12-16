@@ -14,11 +14,8 @@
 
 import Foundation
 
-/// Why the paywall is on screen. Drives the headline and whether "Not yet"
-/// is delayed.
+/// Why the paywall is on screen. Drives the headline and subhead copy.
 enum PaywallTrigger: String, Identifiable {
-    /// Right after onboarding — the one moment every new user sees it.
-    case onboarding
     /// The server returned 402 because the free AI preview is over.
     case aiLimit
     /// The user tapped "Get Spilr Pro" in Profile.
@@ -157,7 +154,7 @@ enum PaywallCopy {
         switch trigger {
         case .aiLimit:
             return "Your free preview has ended."
-        case .onboarding, .profile:
+        case .profile:
             return "It takes a few weeks to see a pattern."
         }
     }
@@ -166,17 +163,11 @@ enum PaywallCopy {
         switch trigger {
         case .aiLimit:
             return "Writing stays free, always. Pro brings back Spilr\u{2019}s reflections, the replies in Daily Chat, your Mirror and the Sunday letter."
-        case .onboarding, .profile:
+        case .profile:
             let base = "Pro keeps every thread, every pattern and every shift, as far back as you\u{2019}ve written."
             guard let trial else { return base }
             return base + " \(trial.phrase.capitalizedFirst) free, because that\u{2019}s about how long it takes Spilr to get good."
         }
-    }
-
-    /// The onboarding paywall holds "Not yet" back briefly so the offer is
-    /// read at least once; everywhere else it can be closed immediately.
-    static func dismissDelay(for trigger: PaywallTrigger) -> TimeInterval {
-        trigger == .onboarding ? 3 : 0
     }
 }
 

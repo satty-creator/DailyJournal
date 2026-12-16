@@ -42,7 +42,7 @@ const OWNER_UIDS = new Set([
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const PREVIEW_DAYS = 3;
+const PREVIEW_DAYS = 14;
 const PREVIEW_BUDGET = { inTok: 150000, outTok: 25000 };  // whole preview
 const PAID_DAILY_BUDGET = { inTok: 150000, outTok: 25000 };
 const OWNER_DAILY_BUDGET = { inTok: 3000000, outTok: 500000 };
@@ -187,6 +187,45 @@ function decideAccess(data, nowMs, surface, isOwner = false) {
   return { allowed: true, entitlement: "free", reason: null, ledger: "trial" };
 }
 
+/**
+ * The preview state for the CLIENT, so it can show "5 days left" / "ended" /
+ * "starts when you first use AI" without reading `aiUsage` (which it can't —
+ * the collection is deny-all). Pure, so it's unit-tested alongside the gate.
+ *
+ * @returns {{ state: "not_started"|"active"|"ended"|"paid"|"owner",
+ *             previewEndsAtMs: number|null }}
+ *   previewEndsAtMs is set only for a started free preview (active or ended).
+ */
+function previewStatusFor(data, nowMs, isOwner = false) {
+  const ent = effectiveEntitlement(data, nowMs, isOwner || !!(data && data.owner));
+  if (ent === "owner") return { state: "owner", previewEndsAtMs: null };
+  if (ent === "paid") return { state: "paid", previewEndsAtMs: null };
+  // "expired" here is a lapsed PAID subscription, not a free previewer; the
+  // client treats it the same as an ended preview for display purposes.
+  const start = previewStartMs(data);
+  if (start == null) return { state: "not_started", previewEndsAtMs: null };
+  const previewEndsAtMs = start + PREVIEW_DAYS * DAY_MS;
+  const state = hasAIAccess(data, nowMs) ? "active" : "ended";
+  return { state, previewEndsAtMs };
+}
+
+/**
+ * The status as `geminiProxy` response headers. Pure string map so the handler
+ * only has to `res.set(...)`. Ends-At rides active/ended; plan/renewal ride
+ * paid only.
+ */
+function previewHeaders(status, { plan = null, renewsAtMs = null } = {}) {
+  const h = { "X-Spilr-Preview-State": String(status.state) };
+  if (status.previewEndsAtMs != null) {
+    h["X-Spilr-Preview-Ends-At"] = String(status.previewEndsAtMs);
+  }
+  if (status.state === "paid") {
+    if (plan != null) h["X-Spilr-Plan"] = String(plan);
+    if (renewsAtMs != null) h["X-Spilr-Renews-At"] = String(renewsAtMs);
+  }
+  return h;
+}
+
 /* ── RevenueCat webhook ──────────────────────────────────────────────────── */
 
 const PRO_ENTITLEMENT_ID = "spilr_ai_mood_journal_pro";
@@ -246,5 +285,6 @@ module.exports = {
   EXPIRY_GRACE_MS,
   PRO_ENTITLEMENT_ID,
   isOwnerToken, effectiveEntitlement, hasAIAccess, decideAccess, previewStartMs,
+  previewStatusFor, previewHeaders,
   resolveAppUserId, entitlementUpdateFromEvent,
 };

@@ -23,21 +23,8 @@ enum PaywallPresenter {
 
     static let aiLimitCooldown: TimeInterval = 20 * 60 * 60
     private static let lastAILimitShownKey = "spilr.paywall.lastAILimitShownAt"
-    private static let pendingOnboardingKey = "spilr.paywall.pendingOnboarding"
-
-    /// Set by onboarding when it finishes; consumed by MainTabView.
-    static var hasPendingOnboardingPaywall: Bool {
-        get { UserDefaults.standard.bool(forKey: pendingOnboardingKey) }
-        set { UserDefaults.standard.set(newValue, forKey: pendingOnboardingKey) }
-    }
 
     static var isShowing: Bool { current != nil }
-
-    /// In-memory claim on the onboarding paywall. MainTabView's `.task` can run
-    /// more than once (the tab view is rebuilt as RootView transitions), and
-    /// each run awaits before presenting — without this, a second run
-    /// presented a second paywall right after the user dismissed the first.
-    static var onboardingPaywallClaimed = false
 
     /// Whether a paywall for `trigger` should be shown right now.
     static func shouldPresent(_ trigger: PaywallTrigger, now: Date = Date()) -> Bool {
@@ -71,10 +58,7 @@ enum PaywallPresenter {
         .preferredColorScheme(ThemeManager.shared.colorScheme)
 
         let controller = UIHostingController(rootView: AnyView(view))
-        controller.modalPresentationStyle = trigger == .onboarding ? .fullScreen : .pageSheet
-        // Swipe-to-dismiss would skip "Not yet"'s delay on the onboarding
-        // paywall; the view itself re-enables it once "Not yet" appears.
-        controller.isModalInPresentation = trigger == .onboarding
+        controller.modalPresentationStyle = .pageSheet
         host = controller
         current = controller
         top.present(controller, animated: true)
