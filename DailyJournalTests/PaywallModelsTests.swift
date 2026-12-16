@@ -11,7 +11,7 @@ import XCTest
 
 final class PaywallModelsTests: XCTestCase {
 
-    private let twoWeeks = TrialOffer(value: 2, unit: .week)
+    private let oneMonth = TrialOffer(value: 1, unit: .month)
 
     private func plan(_ kind: PaywallPlan.Kind, _ price: String, _ value: Decimal, trial: TrialOffer? = nil) -> PaywallPlan {
         PaywallPlan(id: "\(kind)", kind: kind, localizedPrice: price, price: value, trial: trial)
@@ -20,17 +20,18 @@ final class PaywallModelsTests: XCTestCase {
     // MARK: Trial phrasing
 
     func testTrialPhrase() {
-        XCTAssertEqual(twoWeeks.phrase, "2 weeks")
-        XCTAssertEqual(TrialOffer(value: 1, unit: .month).phrase, "1 month")
+        XCTAssertEqual(TrialOffer(value: 2, unit: .week).phrase, "2 weeks")
+        XCTAssertEqual(oneMonth.phrase, "1 month")
         XCTAssertEqual(TrialOffer(value: 3, unit: .day).phrase, "3 days")
-        XCTAssertEqual(twoWeeks.approximateDays, 14)
+        XCTAssertEqual(TrialOffer(value: 2, unit: .week).approximateDays, 14)
+        XCTAssertEqual(oneMonth.approximateDays, 30)
     }
 
     // MARK: CTA
 
     func testCTAStatesTheTrialNotThePrice() {
-        let monthly = plan(.monthly, "$5.99", 5.99, trial: twoWeeks)
-        XCTAssertEqual(PaywallCopy.ctaTitle(for: monthly), "Start 2 weeks free")
+        let monthly = plan(.monthly, "$5.99", 5.99, trial: oneMonth)
+        XCTAssertEqual(PaywallCopy.ctaTitle(for: monthly), "Start 1 month free")
         XCTAssertFalse(PaywallCopy.ctaTitle(for: monthly).contains("$"),
                        "Never put the price in the button — it lives in the fine print.")
     }
@@ -44,8 +45,8 @@ final class PaywallModelsTests: XCTestCase {
     // MARK: Required disclosure (App Review 3.1.2)
 
     func testFinePrintDisclosesTrialPriceRenewalAndCancellation() {
-        let text = PaywallCopy.finePrint(for: plan(.monthly, "$5.99", 5.99, trial: twoWeeks))
-        XCTAssertTrue(text.contains("2 weeks free"))
+        let text = PaywallCopy.finePrint(for: plan(.monthly, "$5.99", 5.99, trial: oneMonth))
+        XCTAssertTrue(text.contains("1 month free"))
         XCTAssertTrue(text.contains("$5.99/month"))
         XCTAssertTrue(text.contains("Renews automatically"))
         XCTAssertTrue(text.contains("Cancel anytime"))
@@ -62,6 +63,24 @@ final class PaywallModelsTests: XCTestCase {
         let text = PaywallCopy.finePrint(for: plan(.lifetime, "$79.99", 79.99))
         XCTAssertTrue(text.contains("$79.99"))
         XCTAssertTrue(text.contains("No subscription"))
+    }
+
+    // MARK: Trial callout (prominent reassurance above the CTA)
+
+    func testTrialCalloutStatesTheFreePeriodAndNoChargeToday() {
+        let callout = PaywallCopy.trialCallout(for: plan(.monthly, "$5.99", 5.99, trial: oneMonth))
+        XCTAssertEqual(callout?.title, "1 month free")
+        XCTAssertNotNil(callout?.detail)
+        XCTAssertTrue(callout!.detail.contains("won\u{2019}t be charged today"))
+        XCTAssertTrue(callout!.detail.contains("$5.99/month"))
+        XCTAssertTrue(callout!.detail.contains("cancel anytime"))
+    }
+
+    func testNoTrialCalloutForPlansWithoutATrial() {
+        XCTAssertNil(PaywallCopy.trialCallout(for: plan(.annual, "$29.99", 29.99)),
+                     "Yearly has no intro offer — never promise a free month for it.")
+        XCTAssertNil(PaywallCopy.trialCallout(for: plan(.lifetime, "$79.99", 79.99)))
+        XCTAssertNil(PaywallCopy.trialCallout(for: nil))
     }
 
     func testPriceLines() {
@@ -86,7 +105,7 @@ final class PaywallModelsTests: XCTestCase {
     // MARK: Selection + order
 
     func testDefaultSelectionPrefersAnEligibleTrial() {
-        let plans = [plan(.annual, "$29.99", 29.99), plan(.monthly, "$5.99", 5.99, trial: twoWeeks)]
+        let plans = [plan(.annual, "$29.99", 29.99), plan(.monthly, "$5.99", 5.99, trial: oneMonth)]
         XCTAssertEqual(PaywallCopy.defaultSelection(plans)?.kind, .monthly)
     }
 
@@ -103,22 +122,23 @@ final class PaywallModelsTests: XCTestCase {
         XCTAssertEqual(sorted.map(\.kind), [.annual, .monthly, .lifetime])
     }
 
-    // MARK: Headlines + dismissal
+    // MARK: Headlines + subheads
 
     func testHeadlinesPerTrigger() {
+        // Expiry-style triggers share the "preview ended" headline.
         XCTAssertEqual(PaywallCopy.headline(for: .aiLimit), "Your free preview has ended.")
-        XCTAssertEqual(PaywallCopy.headline(for: .onboarding), PaywallCopy.headline(for: .profile))
+        XCTAssertEqual(PaywallCopy.headline(for: .dailyChat), "Your free preview has ended.")
+        XCTAssertEqual(PaywallCopy.headline(for: .mirror), "Your free preview has ended.")
+        // Profile (the proactive upsell) gets the pattern-framed headline.
+        XCTAssertEqual(PaywallCopy.headline(for: .profile), "It takes a few weeks to see a pattern.")
     }
 
     func testAILimitSubheadPromisesWritingStaysFree() {
         XCTAssertTrue(PaywallCopy.subhead(for: .aiLimit, trial: nil).contains("Writing stays free"))
-        XCTAssertTrue(PaywallCopy.subhead(for: .onboarding, trial: twoWeeks).contains("2 weeks free"))
-        XCTAssertFalse(PaywallCopy.subhead(for: .onboarding, trial: nil).contains("free"))
     }
 
-    func testOnlyTheOnboardingPaywallDelaysNotYet() {
-        XCTAssertGreaterThan(PaywallCopy.dismissDelay(for: .onboarding), 0)
-        XCTAssertEqual(PaywallCopy.dismissDelay(for: .profile), 0)
-        XCTAssertEqual(PaywallCopy.dismissDelay(for: .aiLimit), 0)
+    func testProfileSubheadCarriesTheTrialPhraseWhenOffered() {
+        XCTAssertTrue(PaywallCopy.subhead(for: .profile, trial: oneMonth).contains("1 month free"))
+        XCTAssertFalse(PaywallCopy.subhead(for: .profile, trial: nil).contains("free"))
     }
 }

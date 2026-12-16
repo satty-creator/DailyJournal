@@ -3,15 +3,16 @@
 //  DailyJournal
 //
 //  The Spilr Pro paywall. Native SwiftUI in the app's own theme and voice,
-//  replacing the RevenueCatUI template. Shown:
-//    - once, right after onboarding (`PaywallTrigger.onboarding`)
+//  replacing the RevenueCatUI template. Shown only on an explicit gated action:
 //    - when the server says the free AI preview is over (`.aiLimit`)
+//    - from Daily Chat's unlock row (`.dailyChat`) or the Mirror unlock (`.mirror`)
 //    - from Profile → Get Spilr Pro (`.profile`)
-//  Presented via `PaywallPresenter` (or as a sheet from Profile).
+//  Presented via `PaywallPresenter` (or as a sheet from Profile). It is never
+//  presented automatically after onboarding or on preview expiry.
 //
 //  Design notes (from the Sept 2026 growth review):
 //    - The headline justifies the trial instead of asking for money.
-//    - The button states the outcome ("Start 2 weeks free"); the price lives
+//    - The button states the outcome ("Start 1 month free"); the price lives
 //      in the fine print underneath, where it reads as a term.
 //    - "Your spills stay yours either way" answers the privacy objection at
 //      the moment of maximum suspicion.
@@ -42,7 +43,6 @@ struct SpilrPaywallView: View {
     @State private var selectedID: String?
     @State private var isPurchasing = false
     @State private var errorMessage: String?
-    @State private var canDismiss = false
     @State private var restoreMessage: String?
     @State private var purchased = false
 
@@ -75,15 +75,7 @@ struct SpilrPaywallView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("paywall")
-        .interactiveDismissDisabled(!canDismiss)
         .task { await load() }
-        .task {
-            let delay = PaywallCopy.dismissDelay(for: trigger)
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            }
-            withAnimation(.easeIn(duration: 0.3)) { canDismiss = true }
-        }
         .onAppear {
             AnalyticsManager.shared.logEvent(.paywallShown, parameters: ["trigger": trigger.rawValue])
         }
@@ -213,8 +205,38 @@ struct SpilrPaywallView: View {
             .clipShape(Capsule())
     }
 
+    @ViewBuilder
+    private var trialCallout: some View {
+        if let callout = PaywallCopy.trialCallout(for: selectedPlan) {
+            HStack(spacing: 11) {
+                Image(systemName: "gift.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(AppTheme.terracottaDeep)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(callout.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(AppTheme.ink)
+                    Text(callout.detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(AppTheme.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity)
+            .background(AppTheme.terracotta.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("paywall.trialCallout")
+        }
+    }
+
     private var footer: some View {
         VStack(spacing: 10) {
+            trialCallout
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 13))
@@ -273,8 +295,6 @@ struct SpilrPaywallView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(AppTheme.inkSoft)
                 .padding(.top, 2)
-                .opacity(canDismiss ? 1 : 0)
-                .disabled(!canDismiss)
                 .accessibilityIdentifier("paywall.notYet")
         }
         .padding(.horizontal, 24)
@@ -308,7 +328,6 @@ struct SpilrPaywallView: View {
             .padding(.top, 8)
         }
         .padding(32)
-        .onAppear { canDismiss = true }
     }
 
     // MARK: - Actions

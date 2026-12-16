@@ -14,15 +14,16 @@
 
 import Foundation
 
-/// Why the paywall is on screen. Drives the headline and whether "Not yet"
-/// is delayed.
+/// Why the paywall is on screen. Drives the headline and subhead copy.
 enum PaywallTrigger: String, Identifiable {
-    /// Right after onboarding — the one moment every new user sees it.
-    case onboarding
     /// The server returned 402 because the free AI preview is over.
     case aiLimit
     /// The user tapped "Get Spilr Pro" in Profile.
     case profile
+    /// The user tapped into Daily Chat while AI access is blocked.
+    case dailyChat
+    /// The user opened the Mirror tab (or its unlock CTA) while AI access is blocked.
+    case mirror
 
     var id: String { rawValue }
 }
@@ -153,30 +154,37 @@ enum PaywallCopy {
         }
     }
 
+    /// A prominent, plain-language reassurance of the free trial, shown as its
+    /// own callout right above the CTA so the offer can't be missed (the small
+    /// plan-card badge and the fine print were too easy to skim past). Returns
+    /// nil when the selected plan has no trial — so selecting Yearly or Lifetime
+    /// (no intro offer) correctly shows nothing rather than a false promise.
+    static func trialCallout(for plan: PaywallPlan?) -> (title: String, detail: String)? {
+        guard let plan, let trial = plan.trial else { return nil }
+        return (
+            title: "\(trial.phrase.capitalizedFirst) free",
+            detail: "You won\u{2019}t be charged today. Then \(plan.priceLine) \u{2014} cancel anytime before it ends."
+        )
+    }
+
     static func headline(for trigger: PaywallTrigger) -> String {
         switch trigger {
-        case .aiLimit:
+        case .aiLimit, .dailyChat, .mirror:
             return "Your free preview has ended."
-        case .onboarding, .profile:
+        case .profile:
             return "It takes a few weeks to see a pattern."
         }
     }
 
     static func subhead(for trigger: PaywallTrigger, trial: TrialOffer?) -> String {
         switch trigger {
-        case .aiLimit:
+        case .aiLimit, .dailyChat, .mirror:
             return "Writing stays free, always. Pro brings back Spilr\u{2019}s reflections, the replies in Daily Chat, your Mirror and the Sunday letter."
-        case .onboarding, .profile:
+        case .profile:
             let base = "Pro keeps every thread, every pattern and every shift, as far back as you\u{2019}ve written."
             guard let trial else { return base }
             return base + " \(trial.phrase.capitalizedFirst) free, because that\u{2019}s about how long it takes Spilr to get good."
         }
-    }
-
-    /// The onboarding paywall holds "Not yet" back briefly so the offer is
-    /// read at least once; everywhere else it can be closed immediately.
-    static func dismissDelay(for trigger: PaywallTrigger) -> TimeInterval {
-        trigger == .onboarding ? 3 : 0
     }
 }
 
