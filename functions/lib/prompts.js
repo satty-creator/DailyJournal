@@ -189,21 +189,29 @@ GOOD: "An empty day turns into a project. Six of six since the job
 }
 
 /** Prompt ASK — Questions about the user. Temp 0.2. */
-function buildAskPrompt({ safetyRules, question, modelBlock }) {
+function buildAskPrompt({ safetyRules, question, modelBlock, entriesBlock }) {
   return `${safetyRules}
 
-Answer the person's question about themselves FROM THE MODEL, not from
-raw entries. Cite the signature/rule/need you used and give up to three
-receipts (quote + date). If the model has no relevant, evidenced item,
-say exactly that and offer the question that would let the journal
-find out. Never generalise beyond the receipts. <= 120 words. Same word
-rules as Prompt M, and no internal vocabulary on screen: say what the
-entries say, never "your signature" or "this hypothesis".
+Answer the person's question about themselves from two sources: THE MODEL
+(what has been formulated about them so far) and THE ENTRIES below (recent
+and relevant journal moments, each with a date). Prefer the entries when the
+question asks about a specific person, event, or time; use the model for
+patterns. Give up to three receipts (quote + date). A receipt from the model
+cites its item id; a receipt from an entry cites that entry's id and its
+real date. Quote the person's own words — never invent a quote. If NEITHER
+the model nor the entries contain anything relevant and evidenced, say
+exactly that and offer the question that would let the journal find out.
+Never generalise beyond the receipts. <= 120 words. Same word rules as
+Prompt M, and no internal vocabulary on screen: say what the entries say,
+never "your signature" or "this hypothesis".
 
 ${DO_NOT_INFER_LINE}
 
 THE MODEL (what has been formulated so far, with evidence):
 ${modelBlock}
+
+THE ENTRIES (recent & relevant journal moments, with dates):
+${entriesBlock}
 
 USER'S QUESTION:
 "${question}"
@@ -212,8 +220,80 @@ Return ONLY valid JSON:
 { "answer": "", "citations": [{"itemId": "", "quote": "", "date": ""}] }`;
 }
 
+/** Prompt ASK v2 — answers from passages the device retrieved from the
+ *  person's own (decrypted, on-device) entries. Temp 0.2. See lib/ask.js for
+ *  why. `kind` is "recall" (a specific person/event/time: passages only) or
+ *  "self" (what the person is like: the Person Model says what to look for,
+ *  the passages are the proof). Either way an answer needs a quoted receipt,
+ *  and "not in here" is a valid, expected result. */
+function buildAskPromptV2({ safetyRules, question, kind, modelBlock, passagesBlock, today, wholeJournal = false }) {
+  const shared = `Every point you make must be backed by a receipt: a quote copied
+character-for-character from ONE passage (a contiguous span, 4–25 words) plus
+that passage's id. Up to three receipts. Never invent, merge or tidy a quote.
+Speak to the person as "you", warmly and plainly, <= 120 words. Same word rules
+as Prompt M, and no internal vocabulary on screen: never "passage", "the
+model", "signature", "hypothesis", "data". Do not mention what you weren't
+given.
+
+If the passages do not actually answer the question, return
+{"found": false, "answer": "", "citations": []}. That is a correct, expected
+answer — do NOT answer a different question, stretch a loosely related passage
+to fit, or fill the gap from general knowledge.`;
+
+  const task = kind === "self"
+    ? `The person is asking what they are like — their patterns, tendencies or
+character. Two sources:
+- THE MODEL: patterns Spilr has formulated about them, each with a confidence
+  band and whether the person confirmed it (confirmedByPerson). Use it to know
+  what to look for. It is never proof on its own.
+- THE PASSAGES: their own words, each with an id and a date. These are the
+  proof. evidencePassages on a model item names the passages behind it.
+Lead with what is confirmed or best evidenced. Anything not confirmed is said
+tentatively ("it looks like", "more than once", "in March and again in June").
+Describe what they DO and in what situations — never a type, a label, a score
+or a diagnosis. Where the passages show an exception, say so; people are not
+one thing.`
+    : `The person is asking about something specific in their own life — a
+person, an event, a feeling, a time. Answer ONLY from THE PASSAGES: their own
+words, each with an id and a date. Today is ${today || "unknown"}. When the
+question asks "when", "how often" or "last time", use the dates and say them
+("on 12 August", "three times since June"). Only count what the passages show;
+if they may not be everything, say "at least".`;
+
+  const modelSection = kind === "self"
+    ? `\nTHE MODEL (what has been formulated so far):\n${modelBlock}\n` : "";
+
+  // Whole-journal Ask (lib/ask.js): say so, or the model hedges every count
+  // with "at least" and can't trust a "last time".
+  const scopeLine = wholeJournal
+    ? `THE PASSAGES below are the person's ENTIRE journal, oldest first, one per
+line. Nothing has been left out, so "last time", "first time" and "how often"
+can be answered exactly from them. Most passages will be about other things —
+use only the ones that answer the question.
+`
+    : "";
+
+  return `${safetyRules}
+
+${task}
+
+${shared}
+
+${DO_NOT_INFER_LINE}
+${modelSection}
+${scopeLine}THE PASSAGES (the person's own journal words):
+${passagesBlock}
+
+USER'S QUESTION:
+"${question}"
+
+Return ONLY valid JSON:
+{ "found": true, "answer": "", "citations": [{"id": "", "quote": ""}] }`;
+}
+
 module.exports = {
   DO_NOT_INFER_LINE,
+  buildAskPromptV2,
   buildFormulationPrompt,
   buildMirrorMPrompt,
   buildAskPrompt,

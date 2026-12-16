@@ -23,6 +23,12 @@ function stubText(surface, wantJSON) {
     if (surface === "chat_turn" || surface === "chat_turn_cbt") return STUB_CHAT_REPLY;
     return "Today I wrote about what was on my mind, and it felt lighter after.";
   }
+  if (surface === "chat_turn_v2") {
+    // Daily Chat v2 returns a JSON object (see Chat/ChatPromptsV2.swift).
+    return JSON.stringify({
+      heard: {}, asides: [], people: [], reply: STUB_CHAT_REPLY, options: [], user_done: false,
+    });
+  }
   if (surface === "journal_insights") {
     return JSON.stringify({
       bullets: [

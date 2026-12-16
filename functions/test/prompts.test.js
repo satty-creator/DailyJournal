@@ -48,12 +48,13 @@ test("buildMirrorMPrompt carries the shape rules and the exact BAD/GOOD example"
   assert.ok(p.includes("An empty day turns into a project"));
 });
 
-test("buildAskPrompt quotes the user's question and cites the do-not-infer guard", () => {
+test("buildAskPrompt quotes the user's question and interpolates both evidence blocks", () => {
   const p = buildAskPrompt({
     safetyRules: "SAFETY", question: "Why do I always end up doing everything?",
-    modelBlock: "MODEL_MARKER",
+    modelBlock: "MODEL_MARKER", entriesBlock: "ENTRIES_MARKER",
   });
   assert.ok(p.includes('"Why do I always end up doing everything?"'));
   assert.ok(p.includes("MODEL_MARKER"));
+  assert.ok(p.includes("ENTRIES_MARKER"));
   assert.ok(p.includes(DO_NOT_INFER_LINE));
 });
