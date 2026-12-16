@@ -204,6 +204,13 @@ final class AIService {
             throw error
         }
         guard let http = response as? HTTPURLResponse else { throw AIError.invalidResponse }
+        // Every geminiProxy response (200 or 402) carries the user's preview
+        // status in headers; cache it so Profile/Mirror can show "N days left" /
+        // "ended" without reading aiUsage. A response with no such headers (503,
+        // non-proxy) parses to nil and leaves the cache untouched.
+        if let status = Self.parsePreviewHeaders(http) {
+            Task { @MainActor in EntitlementService.shared.notePreviewStatus(status) }
+        }
         guard (200..<300).contains(http.statusCode) else {
             await AnalyticsManager.shared.logEvent(.aiServiceError, parameters: [
                 "surface": surface,
@@ -232,6 +239,26 @@ final class AIService {
         Task { @MainActor in
             EntitlementService.shared.noteAIBudgetExceeded(reason: reason)
         }
+    }
+
+    /// The preview status carried in a geminiProxy response's `X-Spilr-Preview-*`
+    /// headers, or nil when absent. Thin wrapper over the pure
+    /// `PreviewStatus.fromHeaders` so the parsing itself stays unit-tested.
+    static func parsePreviewHeaders(_ http: HTTPURLResponse) -> PreviewStatus? {
+        PreviewStatus.fromHeaders { http.value(forHTTPHeaderField: $0) }
+    }
+
+    /// Proactive gate for a user-initiated premium surface. Returns true when the
+    /// caller may fire its AI call; returns false and presents `trigger`'s paywall
+    /// when we already know AI access is blocked, so the user sees an upgrade
+    /// prompt on tap instead of a doomed request and an error. The server still
+    /// enforces — this only spares a call we know will 402.
+    @MainActor
+    @discardableResult
+    static func requireAIAccess(_ trigger: PaywallTrigger) -> Bool {
+        if EntitlementService.shared.canUseAI { return true }
+        PaywallPresenter.present(trigger)
+        return false
     }
 
     // MARK: - Generate insights
@@ -289,7 +316,7 @@ final class AIService {
 
             return insights
         } catch {
-            await AnalyticsManager.shared.trackAIInsightsFailed(error: error.localizedDescription)
+            await AnalyticsManager.shared.trackAIInsightsFailed(error: "\((error as NSError).domain):\((error as NSError).code)")
             throw error
         }
     }

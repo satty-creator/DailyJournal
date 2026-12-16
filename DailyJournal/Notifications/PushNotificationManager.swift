@@ -76,6 +76,7 @@ final class PushNotificationManager: NSObject, ObservableObject {
                 AnalyticsManager.shared.trackError(PushError.permissionDenied, context: "push_permission_denied")
                 return
             }
+            AnalyticsManager.shared.trackReminderEnabledOnce()
             DispatchQueue.main.async {
                 UIApplication.shared.registerForRemoteNotifications()
             }

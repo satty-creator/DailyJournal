@@ -252,6 +252,12 @@ final class TemplateRunnerViewModel: ObservableObject {
         service.createEntry(entry)
         clearDraft()
 
+        // Funnel milestone — identifiers/counts only, never entry content.
+        AnalyticsManager.shared.trackTemplateCompleted(
+            templateId: template.id,
+            stepCount: template.steps.count
+        )
+
         EntryEnrichment.run(
             entryId: entry.id,
             userId: userId,

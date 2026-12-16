@@ -249,6 +249,12 @@ struct HomeView: View {
     @State private var showAsk              = false
     @State private var showCalendar         = false
     /// First-entry celebration: shown once when the user saves their very first entry.
+    @StateObject private var entitlements = EntitlementService.shared
+    /// One-time "your AI preview has ended, writing stays free" note. Shown once
+    /// per install the first time we observe the preview ended (see Task 7).
+    @AppStorage("spilr.previewEndedNoteShown") private var previewEndedNoteShown = false
+    @State private var showPreviewEndedNote = false
+
     @AppStorage("spilr.firstEntryCelebrationShown") private var firstEntryCelebrationShown = false
     @State private var celebrationEntry: JournalEntry?
     /// Drives the answered sheet. `.sheet(item:)` clears this before `onDismiss`
@@ -364,10 +370,13 @@ struct HomeView: View {
                 .refreshable { await vm.load() }
 
                 autoSaveToastOverlay
+                previewEndedNoteOverlay
             }
             .navigationBarHidden(true)
+            .onChange(of: entitlements.previewStatus) { _, _ in evaluatePreviewEndedNote() }
             .task {
                 await vm.load()
+                evaluatePreviewEndedNote()
                 // First-entry celebration on the FIRST entry, wherever it was
                 // written. The Home write flows below fire this from their own
                 // onDismiss/onSave, but an entry written inside the onboarding
@@ -386,10 +395,7 @@ struct HomeView: View {
                 // very-first-entry case is handled at the celebration-sheet
                 // dismiss below (the ideal high-consent moment). iOS shows the
                 // system prompt only once regardless of how often this is called.
-                // Also held while the post-onboarding Spilr Pro paywall is
-                // pending — MainTabView asks for push once it closes, so the
-                // system alert never lands on top of the paywall.
-                if !vm.recentEntries.isEmpty && !PaywallPresenter.hasPendingOnboardingPaywall {
+                if !vm.recentEntries.isEmpty {
                     PushNotificationManager.shared.requestAuthorization()
                 }
             }
@@ -630,6 +636,74 @@ struct HomeView: View {
         autoSavedEntry = nil
         autoSaveUndo = nil
         autoSaveToastToken = nil
+    }
+
+    // MARK: Preview-ended note (one-time)
+
+    /// Shows the note the first time the preview is observed ended — usually the
+    /// enrichment 402 from the first post-expiry save flips the status while the
+    /// user is back on Home. Lightweight, non-dimming, dismissible, once.
+    private func evaluatePreviewEndedNote() {
+        guard !showPreviewEndedNote else { return }
+        if PreviewStatusCopy.shouldShowEndedNote(entitlements.previewStatus, alreadyShown: previewEndedNoteShown) {
+            withAnimation(.easeOut(duration: 0.25)) { showPreviewEndedNote = true }
+            AnalyticsManager.shared.logEvent(.previewEndedNoteShown)
+        }
+    }
+
+    private func dismissPreviewEndedNote(logDismiss: Bool = true) {
+        previewEndedNoteShown = true
+        withAnimation(.easeOut(duration: 0.2)) { showPreviewEndedNote = false }
+        if logDismiss { AnalyticsManager.shared.logEvent(.previewEndedNoteDismissed) }
+    }
+
+    @ViewBuilder
+    private var previewEndedNoteOverlay: some View {
+        if showPreviewEndedNote {
+            VStack {
+                Spacer()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Entry saved")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(AppTheme.ink)
+                            Text("Your AI preview has ended. Writing stays free.")
+                                .font(AppTheme.editorialBody(size: 14))
+                                .foregroundStyle(AppTheme.inkSoft)
+                            Button {
+                                dismissPreviewEndedNote(logDismiss: false)
+                                AnalyticsManager.shared.logEvent(.previewExploreProTapped)
+                                PaywallPresenter.present(.aiLimit)
+                            } label: {
+                                Text("Explore Pro ›")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(AppTheme.terracottaDeep)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 2)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            dismissPreviewEndedNote()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(AppTheme.inkSoft)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(AppTheme.cream)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: AppTheme.cardShadow, radius: 16, x: 0, y: 6)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 
     // MARK: - Header (prototype "screen-head")

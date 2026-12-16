@@ -6,6 +6,7 @@
 import SwiftUI
 import AuthenticationServices
 import UserNotifications
+import RevenueCat
 
 // MARK: - Root
 struct RootView: View {
@@ -267,33 +268,6 @@ struct MainTabView: View {
             mirrorVM.setUserId(uid)
             await mirrorVM.load(showSpinner: false)
         }
-        .task {
-            await presentOnboardingPaywallIfPending()
-        }
-    }
-
-    /// The Spilr Pro paywall, once, right after onboarding. Waits for the AI
-    /// consent sheet (shown to every new user on first landing) to be answered
-    /// first, so the two never stack. Push permission is asked after the
-    /// paywall closes, not over it — HomeView holds its own ask while the
-    /// pending flag is set.
-    private func presentOnboardingPaywallIfPending() async {
-        // Claimed before the first `await`, so only one run can ever present.
-        guard PaywallPresenter.hasPendingOnboardingPaywall,
-              !PaywallPresenter.onboardingPaywallClaimed else { return }
-        PaywallPresenter.onboardingPaywallClaimed = true
-        await EntitlementService.shared.refresh()
-        while UserDefaults.standard.aiConsentGranted == nil {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            if Task.isCancelled { PaywallPresenter.onboardingPaywallClaimed = false; return }
-        }
-        // Let the tab view and any just-dismissed sheet settle.
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        if Task.isCancelled { PaywallPresenter.onboardingPaywallClaimed = false; return }
-        PaywallPresenter.present(.onboarding) {
-            PaywallPresenter.hasPendingOnboardingPaywall = false
-            PushNotificationManager.shared.requestAuthorization()
-        }
     }
 }
 
@@ -401,45 +375,67 @@ struct ProfileView: View {
                     }
 
                     // MARK: Spilr Pro
+                    // One grouped component across four preview states (see
+                    // PreviewStatusCopy.profile). Status on top, one action below a
+                    // divider. "Manage subscription" opens the App Store page (via
+                    // RevenueCat's managementURL, NOT showManageSubscriptions() — its
+                    // native sheet traps a user whose App Store session isn't
+                    // authenticated) and shows only for a real StoreKit sub; owner/
+                    // debug access has nothing to manage, so its action row is hidden.
                     if !authViewModel.isGuest {
+                        let proRow = PreviewStatusCopy.profile(entitlements.previewStatus)
+                        let showsAction = !proRow.isManage || entitlements.isPro
                         Section {
-                            if entitlements.hasProAccess {
+                            VStack(spacing: 0) {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "checkmark.seal.fill")
+                                    Image(systemName: proRow.isManage ? "checkmark.seal.fill" : "sparkles")
                                         .font(.system(size: 18))
                                         .foregroundStyle(AppTheme.terracotta)
-                                    Text(entitlements.accessLabel)
-                                        .accessibilityIdentifier("profile.proStatus")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(AppTheme.ink)
-                                }
-                                .padding(.vertical, 4)
-                                .listRowBackground(AppTheme.cream)
-                            } else {
-                                Button {
-                                    showPaywall = true
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 18))
-                                            .foregroundStyle(AppTheme.terracotta)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("Get Spilr Pro")
-                                                .font(.system(size: 15, weight: .semibold))
-                                                .foregroundStyle(AppTheme.ink)
-                                            Text("Unlimited AI, deeper patterns.")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(proRow.title)
+                                            .accessibilityIdentifier("profile.proStatus")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(AppTheme.ink)
+                                        if let subtitle = proRow.subtitle {
+                                            Text(subtitle)
                                                 .font(.caption)
                                                 .foregroundStyle(AppTheme.inkSoft)
                                         }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption)
-                                            .foregroundStyle(AppTheme.inkSoft)
                                     }
-                                    .padding(.vertical, 4)
+                                    Spacer()
                                 }
-                                .listRowBackground(AppTheme.cream)
+                                .padding(.vertical, 10)
+
+                                if showsAction {
+                                    Divider().overlay(AppTheme.inkSoft.opacity(0.15))
+                                    Button {
+                                        if proRow.isManage {
+                                            AnalyticsManager.shared.logEvent(.previewManageTapped)
+                                            Task {
+                                                let fallback = URL(string: "https://apps.apple.com/account/subscriptions")!
+                                                let url = (try? await Purchases.shared.customerInfo())?.managementURL ?? fallback
+                                                await UIApplication.shared.open(url)
+                                            }
+                                        } else {
+                                            AnalyticsManager.shared.logEvent(.previewExploreProTapped)
+                                            showPaywall = true
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Text(proRow.action)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(proRow.isManage ? AppTheme.ink : AppTheme.terracottaDeep)
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption)
+                                                .foregroundStyle(AppTheme.inkSoft)
+                                        }
+                                        .padding(.vertical, 10)
+                                    }
+                                    .accessibilityIdentifier(proRow.isManage ? "profile.manageSubscription" : "profile.explorePro")
+                                }
                             }
+                            .listRowBackground(AppTheme.cream)
                         }
                     }
 

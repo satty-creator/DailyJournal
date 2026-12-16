@@ -121,6 +121,22 @@ enum AnalyticsEvent: String {
     case paywallPurchased = "paywall_purchased"
     case paywallDismissed = "paywall_dismissed"
 
+    // AI preview transparency
+    case previewExploreProTapped = "preview_explore_pro_tapped"
+    case previewManageTapped = "preview_manage_tapped"
+    case previewEndedNoteShown = "preview_ended_note_shown"
+    case previewEndedNoteDismissed = "preview_ended_note_dismissed"
+
+    // Growth & retention (pass 1) — funnel milestones. The "first…"/reminder/
+    // preview events fire once per install via AnalyticsOnceGuard.
+    case onboardingSkipped = "onboarding_skipped"
+    case firstEntrySaved = "first_entry_saved"
+    case firstReflectionViewed = "first_reflection_viewed"
+    case aiPreviewStarted = "ai_preview_started"
+    case previewExpired = "preview_expired"
+    case templateCompleted = "template_completed"
+    case reminderEnabled = "reminder_enabled"
+
     // Settings
     case settingsOpened = "settings_opened"
     case privacyPolicyViewed = "privacy_policy_viewed"
@@ -244,6 +260,63 @@ final class AnalyticsManager {
 
     func trackLoginCompleted(provider: String) {
         logEvent(.loginCompleted, parameters: ["provider": provider])
+    }
+
+    // MARK: - Growth & retention (pass 1)
+
+    /// Onboarding finished without a guided first entry.
+    func trackOnboardingSkipped() {
+        logEvent(.onboardingSkipped)
+    }
+
+    /// First entry ever written on this install. Fired from the shared post-save
+    /// tail (`EntryEnrichment.run`); the once-guard makes it fire exactly once
+    /// even though the call site runs on every save.
+    func trackFirstEntrySavedOnce(sessionType: String, aiAvailable: Bool) {
+        guard AnalyticsOnceGuard.claim("spilr.analytics.firstEntrySaved") else { return }
+        logEvent(.firstEntrySaved, parameters: [
+            "session_type": sessionType,
+            "ai_available": flag(aiAvailable)
+        ])
+    }
+
+    /// First time a Spilr reflection is actually shown. `source`: "onboarding" / "editor".
+    func trackFirstReflectionViewedOnce(source: String) {
+        guard AnalyticsOnceGuard.claim("spilr.analytics.firstReflectionViewed") else { return }
+        logEvent(.firstReflectionViewed, parameters: ["source": source])
+    }
+
+    /// A template run finished. Identifiers/counts only — no entry content.
+    func trackTemplateCompleted(templateId: String, stepCount: Int) {
+        logEvent(.templateCompleted, parameters: [
+            "template_id": templateId,
+            "step_count": stepCount
+        ])
+    }
+
+    /// System notification permission granted. Once per install.
+    func trackReminderEnabledOnce() {
+        guard AnalyticsOnceGuard.claim("spilr.analytics.reminderEnabled") else { return }
+        logEvent(.reminderEnabled)
+    }
+
+    /// Client-observed start of the free AI preview (the server stamps the real
+    /// clock). Once per install; call only on the edge into `.active`.
+    func trackAIPreviewStarted() {
+        guard AnalyticsOnceGuard.claim("spilr.analytics.aiPreviewStarted") else { return }
+        logEvent(.aiPreviewStarted)
+    }
+
+    /// The free AI preview ended. Once per install; call only on the edge into
+    /// `.ended` from a preview origin.
+    func trackPreviewExpired() {
+        guard AnalyticsOnceGuard.claim("spilr.analytics.previewExpired") else { return }
+        logEvent(.previewExpired)
+    }
+
+    /// Subscription segmentation: "owner" / "pro" / "free".
+    func setTier(_ tier: String) {
+        setUserProperty(tier, forName: "tier")
     }
 
     // Onboarding

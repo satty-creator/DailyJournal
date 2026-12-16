@@ -311,20 +311,20 @@ struct OnboardingView: View {
 
     // MARK: - Finish
 
-    /// Only a completed guided first entry queues the Spilr Pro paywall —
-    /// "the app earns the paywall first". Skipping (here, or by backing out
-    /// of the guided entry without saving) goes straight to Home; the AI-limit
-    /// and Profile paywall triggers are unaffected.
+    /// Onboarding no longer queues a Spilr Pro paywall after the first entry —
+    /// the user lands on Home uninterrupted. Subscription plans stay reachable
+    /// in Profile, and the contextual paywall still shows on an explicit gated
+    /// tap (Daily Chat, Mirror Ask).
     private func finishOnboarding(wroteEntry: Bool) {
-        if wroteEntry {
-            PaywallPresenter.hasPendingOnboardingPaywall = true
-        }
         UserDefaults.standard.onboardingCompleted = true
         AnalyticsManager.shared.trackOnboardingCompleted(
             totalSteps: 8,
             duration: Date().timeIntervalSince(startedAt),
             wroteFirstEntry: wroteEntry
         )
+        if !wroteEntry {
+            AnalyticsManager.shared.trackOnboardingSkipped()
+        }
         onComplete()
     }
 }

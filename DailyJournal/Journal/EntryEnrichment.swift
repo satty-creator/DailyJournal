@@ -74,6 +74,12 @@ enum EntryEnrichment {
                     aiAvailable: AIService.shared.isAIAvailable,
                     compositionSeconds: composedFrom.map { Int(Date().timeIntervalSince($0)) }
                 )
+                // `first_entry_saved` — the activation milestone. Self-guards to
+                // once per install, so it rides the same new-entry gate above.
+                AnalyticsManager.shared.trackFirstEntrySavedOnce(
+                    sessionType: sessionType.analyticsName,
+                    aiAvailable: AIService.shared.isAIAvailable
+                )
             }
         }
 

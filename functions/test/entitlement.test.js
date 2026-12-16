@@ -221,3 +221,57 @@ test("the Gemini stub returns Gemini's own response shape", () => {
   const parsed = JSON.parse(insights.candidates[0].content.parts[0].text);
   assert.equal(parsed.bullets.length, 2);
 });
+
+/* ── preview status (for client transparency headers) ───────────────────────── */
+
+test("previewStatusFor: not started when the preview clock hasn't begun", () => {
+  const d = freeDoc({ previewStartedAt: undefined });
+  const s = E.previewStatusFor(d, T0, false);
+  assert.deepEqual(s, { state: "not_started", previewEndsAtMs: null });
+});
+
+test("previewStatusFor: active inside the window, with the end date", () => {
+  const s = E.previewStatusFor(freeDoc(), T0 + 2 * DAY, false);
+  assert.equal(s.state, "active");
+  assert.equal(s.previewEndsAtMs, T0 + E.PREVIEW_DAYS * DAY);
+});
+
+test("previewStatusFor: ended by time, end date still reported", () => {
+  const s = E.previewStatusFor(freeDoc(), T0 + (E.PREVIEW_DAYS * DAY) + 1, false);
+  assert.equal(s.state, "ended");
+  assert.equal(s.previewEndsAtMs, T0 + E.PREVIEW_DAYS * DAY);
+});
+
+test("previewStatusFor: ended early when the token budget is spent", () => {
+  const d = freeDoc({ trialOutTok: E.PREVIEW_BUDGET.outTok });
+  const s = E.previewStatusFor(d, T0 + 1000, false);
+  assert.equal(s.state, "ended");
+});
+
+test("previewStatusFor: paid and owner report no preview end date", () => {
+  const paid = E.previewStatusFor(freeDoc({ entitlement: "paid", expiresAtMs: T0 + 365 * DAY }), T0, false);
+  assert.deepEqual(paid, { state: "paid", previewEndsAtMs: null });
+  const owner = E.previewStatusFor(freeDoc(), T0, true);
+  assert.deepEqual(owner, { state: "owner", previewEndsAtMs: null });
+});
+
+test("previewHeaders: omits Ends-At when not started", () => {
+  const h = E.previewHeaders({ state: "not_started", previewEndsAtMs: null });
+  assert.equal(h["X-Spilr-Preview-State"], "not_started");
+  assert.equal("X-Spilr-Preview-Ends-At" in h, false);
+});
+
+test("previewHeaders: active includes the end date as a string", () => {
+  const h = E.previewHeaders({ state: "active", previewEndsAtMs: T0 + E.PREVIEW_DAYS * DAY });
+  assert.equal(h["X-Spilr-Preview-State"], "active");
+  assert.equal(h["X-Spilr-Preview-Ends-At"], String(T0 + E.PREVIEW_DAYS * DAY));
+});
+
+test("previewHeaders: paid plan details only when provided and state is paid", () => {
+  const h = E.previewHeaders({ state: "paid", previewEndsAtMs: null }, { plan: "annual", renewsAtMs: T0 + 365 * DAY });
+  assert.equal(h["X-Spilr-Plan"], "annual");
+  assert.equal(h["X-Spilr-Renews-At"], String(T0 + 365 * DAY));
+  // Preview states never carry plan headers, even if passed by mistake.
+  const h2 = E.previewHeaders({ state: "active", previewEndsAtMs: T0 }, { plan: "annual" });
+  assert.equal("X-Spilr-Plan" in h2, false);
+});

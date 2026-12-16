@@ -2,17 +2,18 @@
 //  OnboardingPaywallTests.swift
 //  DailyJournalUITests
 //
-//  "The app earns the Spilr Pro paywall first" — it only shows after a
-//  completed guided first entry, never on skip, and always only once.
+//  Onboarding no longer presents a Spilr Pro paywall. A completed guided
+//  first entry ends on the Second Look payoff and then lands on Home,
+//  uninterrupted. Subscription plans stay reachable in Profile, and the
+//  contextual paywall still shows on an explicit gated tap — neither is
+//  covered here.
 //
 
 import XCTest
 
 final class OnboardingPaywallTests: SpilrUITestCase {
 
-    /// Skipping the guided first entry goes straight to Today — no paywall,
-    /// not even later. (The AI-limit and Profile paywall triggers are
-    /// untouched — this only covers the onboarding trigger.)
+    /// Skipping the guided first entry goes straight to Today — no paywall.
     func testSkippingTheFirstEntryGoesHomeWithoutPaywall() {
         launch(as: .onboardingLater)
         walkOnboardingToFirstQuestion()
@@ -23,8 +24,8 @@ final class OnboardingPaywallTests: SpilrUITestCase {
     }
 
     /// The full guided-entry path: onboarding intake → guided first entry →
-    /// weave → save → Second look → paywall.
-    func testCompletingTheGuidedFirstEntryEndsOnSecondLookThenPaywall() {
+    /// weave → save → Second look → Home. No paywall anywhere.
+    func testCompletingTheGuidedFirstEntryEndsOnSecondLookThenHome() {
         launch(as: .onboardingChat)
         walkOnboardingToFirstQuestion()
         tap("onboarding.answer")
@@ -35,25 +36,15 @@ final class OnboardingPaywallTests: SpilrUITestCase {
         XCTAssertTrue(app.staticTexts["You came in at 7, you're leaving at 4."].waitForExistence(timeout: 5))
         secondLookContinue.tap()
 
-        assertAppears("paywall.headline", timeout: 25)
-
-        // Real App Store Connect terms via the fixture store: monthly carries
-        // the 2-week trial, so it's pre-selected and the CTA says so.
-        XCTAssertEqual(element("paywall.cta").label, "Start 2 weeks free")
-        XCTAssertTrue(element("paywall.plan.monthly").exists)
-        XCTAssertTrue(element("paywall.plan.annual").exists)
-        XCTAssertTrue(element("paywall.plan.lifetime").exists)
-
-        // "Not yet" is held back briefly on the onboarding paywall, then works.
-        tap("paywall.notYet", timeout: 10)
+        // Lands on Home directly — the onboarding paywall was removed.
         assertInMainApp()
-        assertDoesNotAppear("paywall", within: 2)
+        assertDoesNotAppear("paywall", within: 3)
     }
 
     /// Declining AI during onboarding still completes: no "SPILR ASKS" label
     /// backed by a model call, no AI bullets on Second look, but the entry
     /// still saves and the delta line still shows (it's the user's own
-    /// numbers, not generated text).
+    /// numbers, not generated text). Still no paywall.
     func testLocalOnlyConsentStillCompletesTheGuidedEntry() {
         launch(as: .onboardingChat)
         walkOnboardingToFirstQuestion(declineAI: true)
@@ -66,7 +57,8 @@ final class OnboardingPaywallTests: SpilrUITestCase {
                       "Local-only consent should fall back to the user's own words, never generated bullets")
         secondLookContinue.tap()
 
-        assertAppears("paywall.headline", timeout: 25)
+        assertInMainApp()
+        assertDoesNotAppear("paywall", within: 3)
     }
 
     /// Backing out of the guided entry without saving doesn't finish
@@ -86,16 +78,17 @@ final class OnboardingPaywallTests: SpilrUITestCase {
         assertDoesNotAppear("paywall", within: 2)
     }
 
-    /// The paywall shows once. A relaunch must not show it again.
-    func testOnboardingPaywallShowsOnlyOnce() {
+    /// Completing the first entry never shows the paywall, and a relaunch
+    /// without resetting state still shows none.
+    func testCompletingTheFirstEntryNeverShowsThePaywall() {
         launch(as: .onboardingLater)
         walkOnboardingToFirstQuestion()
         tap("onboarding.answer")
         completeGuidedFirstEntry().tap()
-        tap("paywall.notYet", timeout: 25)
         assertInMainApp()
+        assertDoesNotAppear("paywall", within: 4)
 
-        // Relaunch WITHOUT resetting state.
+        // Relaunch WITHOUT resetting state — still no paywall.
         app.terminate()
         let again = XCUIApplication()
         again.launchArguments = ["-UITests", "-UseFirebaseEmulator", "-UITestFixturePaywall",

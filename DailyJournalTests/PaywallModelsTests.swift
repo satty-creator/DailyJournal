@@ -103,22 +103,15 @@ final class PaywallModelsTests: XCTestCase {
         XCTAssertEqual(sorted.map(\.kind), [.annual, .monthly, .lifetime])
     }
 
-    // MARK: Headlines + dismissal
+    // MARK: Headlines + subheads
 
     func testHeadlinesPerTrigger() {
         XCTAssertEqual(PaywallCopy.headline(for: .aiLimit), "Your free preview has ended.")
-        XCTAssertEqual(PaywallCopy.headline(for: .onboarding), PaywallCopy.headline(for: .profile))
     }
 
     func testAILimitSubheadPromisesWritingStaysFree() {
         XCTAssertTrue(PaywallCopy.subhead(for: .aiLimit, trial: nil).contains("Writing stays free"))
-        XCTAssertTrue(PaywallCopy.subhead(for: .onboarding, trial: twoWeeks).contains("2 weeks free"))
-        XCTAssertFalse(PaywallCopy.subhead(for: .onboarding, trial: nil).contains("free"))
-    }
-
-    func testOnlyTheOnboardingPaywallDelaysNotYet() {
-        XCTAssertGreaterThan(PaywallCopy.dismissDelay(for: .onboarding), 0)
-        XCTAssertEqual(PaywallCopy.dismissDelay(for: .profile), 0)
-        XCTAssertEqual(PaywallCopy.dismissDelay(for: .aiLimit), 0)
+        XCTAssertTrue(PaywallCopy.subhead(for: .profile, trial: twoWeeks).contains("2 weeks free"))
+        XCTAssertFalse(PaywallCopy.subhead(for: .profile, trial: nil).contains("free"))
     }
 }

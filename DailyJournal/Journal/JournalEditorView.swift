@@ -473,6 +473,7 @@ struct JournalEditorView: View {
             // those would quietly inflate the metric.
             if hasInsights {
                 AnalyticsManager.shared.logEvent(.aiInsightsViewed)
+                AnalyticsManager.shared.trackFirstReflectionViewedOnce(source: "editor")
             }
         }
     }
