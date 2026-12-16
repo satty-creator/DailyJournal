@@ -83,7 +83,7 @@ final class PreviewStatusTests: XCTestCase {
 
     func testProfileCopyPerState() {
         XCTAssertEqual(PreviewStatusCopy.profile(PreviewStatus(state: .notStarted), now: now),
-                       .init(title: "7-day AI preview", subtitle: "Starts when you first use AI.",
+                       .init(title: "14-day AI preview", subtitle: "Starts when you first use AI.",
                              action: "Explore Spilr Pro", isManage: false))
 
         let active = PreviewStatusCopy.profile(PreviewStatus(state: .active, endsAt: now.addingTimeInterval(2.5 * day)), now: now)

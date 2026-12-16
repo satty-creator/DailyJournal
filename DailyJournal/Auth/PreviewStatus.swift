@@ -110,7 +110,7 @@ enum PreviewStatusCopy {
     static func profile(_ s: PreviewStatus, now: Date = Date()) -> ProfileRow {
         switch s.resolvedState(now: now) {
         case .notStarted:
-            return ProfileRow(title: "7-day AI preview",
+            return ProfileRow(title: "14-day AI preview",
                               subtitle: "Starts when you first use AI.",
                               action: "Explore Spilr Pro", isManage: false)
         case .active:

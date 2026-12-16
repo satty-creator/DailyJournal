@@ -41,7 +41,7 @@ const OWNER_UIDS = new Set([
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const PREVIEW_DAYS = 7;
+const PREVIEW_DAYS = 14;
 const PREVIEW_BUDGET = { inTok: 150000, outTok: 25000 };  // whole preview
 const PAID_DAILY_BUDGET = { inTok: 150000, outTok: 25000 };
 const OWNER_DAILY_BUDGET = { inTok: 3000000, outTok: 500000 };
