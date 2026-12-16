@@ -76,6 +76,7 @@ final class PushNotificationManager: NSObject, ObservableObject {
                 AnalyticsManager.shared.trackError(PushError.permissionDenied, context: "push_permission_denied")
                 return
             }
+            AnalyticsManager.shared.trackReminderEnabledOnce()
             DispatchQueue.main.async {
                 UIApplication.shared.registerForRemoteNotifications()
             }
@@ -218,17 +219,22 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
     }
 
     /// The user tapped a push (banner, lock screen, or notification centre) —
-    /// route by the `type` the server put in `data`. FCM merges `data` straight
-    /// into `userInfo`, so no FCM-specific parsing is needed here. Exactly three
-    /// values exist today (`sendPushToUser` call sites in `functions/index.js`):
-    /// "weekly_letter", "daily_reading", "unlock_hint". Anything else — including
-    /// a payload with no `type` at all — does nothing, the same as before this
-    /// method existed.
+    /// route by the `type` in `userInfo`. FCM merges a push's `data` straight
+    /// into `userInfo`, so server pushes and locally-scheduled notifications
+    /// share this one switch. Three values exist today: "weekly_letter" and
+    /// "unlock_hint" from the server (`sendPushToUser` call sites in
+    /// `functions/index.js`), and "future_self" from the locally-scheduled
+    /// letter (`FutureSelfSheet`), which also carries an `entryId`. Anything
+    /// else — including a payload with no `type` at all, or a stale
+    /// "daily_reading" push from before that feature was retired — does nothing,
+    /// the same as before this method existed.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let type = response.notification.request.content.userInfo["type"] as? String
+        let userInfo = response.notification.request.content.userInfo
+        let type = userInfo["type"] as? String
+        let entryId = userInfo["entryId"] as? String
         await MainActor.run {
             switch type {
             case "weekly_letter":
@@ -236,11 +242,14 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
                 // flag — a push means one was just written, and the cache-first
                 // read `loadLatest` normally uses would still show last week's.
                 AppRouter.shared.openWeeklyLetter()
-            case "daily_reading", "unlock_hint":
-                // Both are about writing/reading on Home, not the Mirror tab —
-                // "daily_reading" surfaces via HomeView's `spilrNoticedCard`
-                // (reads `mirrorVM.bridgeInsightTitle`), and "unlock_hint" is a
-                // nudge to write, not a Mirror destination.
+            case "future_self":
+                // The scheduled "letter from past you" (a local notification —
+                // FutureSelfSheet). Land on the entry it was written about, scrolled
+                // to and ringed, rather than the top of the Journal list.
+                AppRouter.shared.showInJournal(entryId: entryId)
+            case "unlock_hint":
+                // A nudge to write — Home is the write screen, not a Mirror
+                // destination.
                 AppRouter.shared.selectedTab = .today
             default:
                 break

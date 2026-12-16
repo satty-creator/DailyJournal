@@ -103,6 +103,7 @@ final class EntitlementService: ObservableObject {
         do {
             let info = try await Purchases.shared.customerInfo()
             isPro = info.entitlements[Self.proEntitlementId]?.isActive == true
+            publishTier()
             if isPro { clearAIAccessBlock(); reflectPaidIfNotOwner() }
         } catch {
             AnalyticsManager.shared.trackError(error, context: "entitlement_refresh_failed")
@@ -136,8 +137,18 @@ final class EntitlementService: ObservableObject {
     /// Records the preview status read from a `geminiProxy` response's headers
     /// (`AIService.parsePreviewHeaders`). Server truth; overrides local guesses.
     func notePreviewStatus(_ status: PreviewStatus) {
+        let old = previewStatus.resolvedState()
         previewStatus = status
         persistPreviewStatus()
+        // Funnel events fire on the edge only; the once-guard lives in the
+        // AnalyticsManager methods. Owner/paid mutations bypass this path.
+        let new = status.resolvedState()
+        if PreviewTransitions.started(old: old, new: new) {
+            AnalyticsManager.shared.trackAIPreviewStarted()
+        }
+        if PreviewTransitions.expired(old: old, new: new) {
+            AnalyticsManager.shared.trackPreviewExpired()
+        }
     }
 
     private func persistPreviewStatus() {
@@ -181,6 +192,7 @@ final class EntitlementService: ObservableObject {
             for await info in Purchases.shared.customerInfoStream {
                 let active = info.entitlements[Self.proEntitlementId]?.isActive == true
                 self?.isPro = active
+                self?.publishTier()
                 if active { self?.clearAIAccessBlock(); self?.reflectPaidIfNotOwner() }
             }
         }
@@ -207,6 +219,7 @@ final class EntitlementService: ObservableObject {
 
     private func updateOwner(_ user: User?) {
         isOwner = OwnerAccess.isOwner(email: user?.email, uid: user?.uid)
+        publishTier()
         if isOwner, previewStatus.state != .owner {
             previewStatus = PreviewStatus(state: .owner)
             persistPreviewStatus()
@@ -216,6 +229,13 @@ final class EntitlementService: ObservableObject {
     /// Reflect an active paid subscription locally so Profile reads "You're on
     /// Spilr Pro" before the next AI call's headers confirm it. Keeps any plan /
     /// renewal detail already cached.
+    /// Segmentation user property (owner > pro > free). Called wherever owner or
+    /// pro status resolves, including auth changes via `updateOwner`.
+    private func publishTier() {
+        let tier = isOwner ? "owner" : (hasProAccess ? "pro" : "free")
+        AnalyticsManager.shared.setTier(tier)
+    }
+
     private func reflectPaidIfNotOwner() {
         guard !isOwner else { return }
         previewStatus = PreviewStatus(state: .paid, planLabel: previewStatus.planLabel, renewsAt: previewStatus.renewsAt)

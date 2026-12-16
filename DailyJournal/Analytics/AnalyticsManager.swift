@@ -291,6 +291,8 @@ final class AnalyticsManager {
     /// campaign tokens (e.g. "ph", "hn") so both signals share a vocabulary.
     func trackAttributionSelected(channel: String) {
         logEvent(.attributionSelected, parameters: ["channel": channel])
+        // Segment every later event (and conversion) by acquisition source.
+        setUserProperty(channel, forName: "source")
     }
 
     // MARK: - Growth & retention (pass 1)
